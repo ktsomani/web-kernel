@@ -38,6 +38,8 @@ options:
   --sign-tag TAG               add tag=\"TAG\" (only web-bot-auth with an agent)
   --sign-validity-secs S       signature lifetime, 1..86400 (default 300)
   --print-jwk                  print the key's public JWK and exit
+  --fifo                       fetch in arrival order (no URL scoring or
+                               coverage bonus); for A/B comparisons
   --no-revisit                 only follow links; do not re-queue URLs
                                fetched by earlier runs in --out
 ";
@@ -87,6 +89,7 @@ fn run(args: &[String]) -> Result<(), String> {
             "--all-domains" => cfg.follow = Follow::All,
             "--print-jwk" => print_jwk = true,
             "--no-revisit" => cfg.revisit_known = false,
+            "--fifo" => cfg.priority = drum_frontier::crawl::scheduler::Priority::Fifo,
             "--seeds" => {
                 let path = val()?;
                 let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -196,6 +199,10 @@ fn run(args: &[String]) -> Result<(), String> {
     println!(
         "  links              {} seen, {} new URLs, {} deferred, {} over budget",
         s.links_seen, s.urls_discovered, s.deferred, s.dropped_by_budget
+    );
+    println!(
+        "  displaced          {} (queued URLs replaced by better ones on capped domains)",
+        s.displaced_by_priority
     );
     println!("  outputs            {}", out.join("pages.jsonl").display());
     println!(

@@ -63,7 +63,7 @@ use crate::url_norm::{normalize, resolve, NormalizedUrl};
 use classify::{classify_as, Classified, PageClass};
 use delta::{same_content, simhash, DeltaStore, Validators};
 use robots::{RobotsCache, RobotsFetch, MAX_ROBOTS_BYTES};
-use scheduler::{Admit, BudgetConfig, Poll, Scheduler, Task};
+use scheduler::{Admit, BudgetConfig, Poll, Priority, Scheduler, Task};
 use signing::HttpSigner;
 
 /// Which discovered links to follow.
@@ -89,6 +89,8 @@ pub struct CrawlConfig {
     pub max_depth: u32,
     pub follow: Follow,
     pub budget: BudgetConfig,
+    /// Fetch order: scored URLs with a coverage bonus (default) or FIFO.
+    pub priority: Priority,
     /// Minimum wait between requests to one host.
     pub politeness_floor: Duration,
     /// Hosts whose Crawl-delay exceeds this are skipped.
@@ -122,6 +124,7 @@ impl CrawlConfig {
             max_depth: 10,
             follow: Follow::SeedDomains,
             budget: BudgetConfig::default(),
+            priority: Priority::Score,
             politeness_floor: Duration::from_secs(1),
             max_crawl_delay: Duration::from_secs(60),
             max_retry_after: Duration::from_secs(600),
@@ -170,6 +173,8 @@ pub struct CrawlStats {
     pub domains_blocked: u64,
     /// Pages that asked not to be indexed (written as tombstones).
     pub noindex: u64,
+    /// Queued URLs replaced by better ones on budget-capped domains.
+    pub displaced_by_priority: u64,
 }
 
 // ---- Worker ------------------------------------------------------------------
@@ -727,7 +732,7 @@ pub async fn crawl(cfg: CrawlConfig, seeds: &[String]) -> io::Result<CrawlStats>
 
     let mut co = Coordinator {
         drum: Drum::open(&frontier_dir, DrumConfig::auto(cfg.ram_mb))?,
-        sched: Scheduler::new(cfg.budget),
+        sched: Scheduler::new(cfg.budget).with_priority(cfg.priority),
         delta: DeltaStore::open(cfg.out_dir.join("delta.tsv"))?,
         pages: BufWriter::new(File::create(cfg.out_dir.join("pages.jsonl"))?),
         escalate: BufWriter::new(File::create(cfg.out_dir.join("escalate.jsonl"))?),
@@ -817,6 +822,7 @@ pub async fn crawl(cfg: CrawlConfig, seeds: &[String]) -> io::Result<CrawlStats>
         }
     }
 
+    co.stats.displaced_by_priority = co.sched.stats().displaced;
     co.pages.flush()?;
     co.escalate.flush()?;
     co.delta.flush()?;

@@ -9,17 +9,143 @@
 //! - **Over-budget URLs are deferred, not dropped** (BEAST): they wait in a
 //!   bounded per-domain queue and are admitted if the budget later grows.
 //!   Past the hard cap, or when the deferred queue is full, they are dropped.
-//! - **Politeness is per host**: each host has its own FIFO, at most one
+//! - **Politeness is per host**: each host has its own queue, at most one
 //!   request in flight, and a "not before" time set after each response.
-//!   Ready hosts sit in a min-heap by that time, so a slow host only ever
-//!   holds its own slot and never blocks the others.
+//!   Hosts wait in a min-heap by that time, so a slow host only ever holds
+//!   its own slot and never blocks the others.
+//! - **Prioritization** ([`Priority::Score`], the default): within a host,
+//!   URLs come out by [`url_priority`] (shallow, clean URLs first; likely
+//!   traps such as pagination, sort/session parameters and date archives
+//!   last). Across hosts, the hosts whose wait is over compete on their best
+//!   URL's score plus a coverage bonus that shrinks with each page already
+//!   fetched from the host, so under a page cap a site's first page beats
+//!   another site's tenth. [`Priority::Fifo`] keeps arrival order.
 //!
 //! The scheduler is synchronous and takes `now` as an argument, so it is
 //! deterministic and testable; the async crawler drives it.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
+
+/// How the scheduler orders work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Priority {
+    /// Score URLs and favour hosts with fewer pages fetched.
+    #[default]
+    Score,
+    /// Arrival order within a host; hosts in order of readiness.
+    Fifo,
+}
+
+/// Bonus for a host nothing has been fetched from yet.
+const NEW_HOST_BONUS: i64 = 300;
+/// Coverage bonus lost per page already fetched from a host (capped at 10).
+const PER_FETCHED_PENALTY: i64 = 50;
+
+/// Query keys and path pieces that usually mean pagination, faceting,
+/// session state or other near-duplicate URL spaces.
+const TRAP_QUERY_KEYS: &[&str] = &[
+    "page",
+    "p",
+    "pg",
+    "offset",
+    "start",
+    "sort",
+    "order",
+    "orderby",
+    "dir",
+    "filter",
+    "sid",
+    "sessionid",
+    "session",
+    "phpsessid",
+    "jsessionid",
+    "replytocom",
+    "share",
+    "print",
+    "c",
+    "o",
+    "view",
+    "lang",
+    "ref",
+    "from",
+];
+
+/// Fetch order score for `url` found `depth` links from a seed; higher goes
+/// first. Heuristics, in score points:
+///
+/// - start at 1000, minus 100 per link hop;
+/// - +50 for a site root (`/`);
+/// - -30 per query parameter (up to 3);
+/// - -20 for paths deeper than 4 segments, -40 deeper than 8;
+/// - -200 if it looks like a crawl trap: a trap query key (`page=`,
+///   `sort=`, `sessionid=`, ...), a `/page/N` path, or a date archive path
+///   (`/2026/12/`, `/2026/12/18/`).
+pub fn url_priority(url: &str, depth: u32) -> i64 {
+    let mut score = 1000 - 100 * i64::from(depth.min(9));
+    let Ok(u) = url::Url::parse(url) else {
+        return score;
+    };
+    let segs: Vec<&str> = u
+        .path_segments()
+        .map_or(Vec::new(), |s| s.filter(|x| !x.is_empty()).collect());
+    if segs.is_empty() {
+        score += 50;
+    }
+    match segs.len() {
+        n if n > 8 => score -= 40,
+        n if n > 4 => score -= 20,
+        _ => {}
+    }
+    let keys: Vec<String> = u
+        .query_pairs()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    score -= 30 * keys.len().min(3) as i64;
+
+    let trap_query = keys.iter().any(|k| TRAP_QUERY_KEYS.contains(&k.as_str()));
+    let trap_page_path = segs
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("page") && w[1].bytes().all(|b| b.is_ascii_digit()));
+    let is_year = |s: &str| {
+        s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) && s.starts_with(['1', '2'])
+    };
+    let is_2digits =
+        |s: &str| s.len() <= 2 && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let trap_date = segs.windows(2).any(|w| is_year(w[0]) && is_2digits(w[1]));
+    if trap_query || trap_page_path || trap_date {
+        score -= 200;
+    }
+    score
+}
+
+/// A queued URL: higher score first, then arrival order.
+#[derive(Debug)]
+struct Queued {
+    score: i64,
+    seq: u64,
+    task: Task,
+}
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score && self.seq == other.seq
+    }
+}
+impl Eq for Queued {}
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
 
 /// One URL to fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,10 +245,13 @@ struct Domain {
 
 #[derive(Debug)]
 struct Host {
-    queue: VecDeque<Task>,
+    queue: BinaryHeap<Queued>,
     in_flight: bool,
     not_before: Instant,
-    in_heap: bool,
+    /// In `waiting` or `ready` (exactly one entry across both).
+    scheduled: bool,
+    /// Requests started on this host.
+    fetched: u32,
     domain: String,
 }
 
@@ -134,13 +263,19 @@ pub struct SchedulerStats {
     pub promoted: u64,
     pub dropped_over_cap: u64,
     pub dropped_blocked: u64,
+    /// Queued URLs displaced by a better URL of the same capped domain.
+    pub displaced: u64,
 }
 
 pub struct Scheduler {
     budget: BudgetConfig,
+    priority: Priority,
     domains: HashMap<String, Domain>,
     hosts: HashMap<String, Host>,
-    ready: BinaryHeap<Reverse<(Instant, u64, String)>>,
+    /// Hosts with work, waiting for their politeness time.
+    waiting: BinaryHeap<Reverse<(Instant, u64, String)>>,
+    /// Hosts whose time has come, best score first (ties: earliest).
+    ready: BinaryHeap<(i64, Reverse<u64>, String)>,
     seq: u64,
     queued_now: usize,
     in_flight: usize,
@@ -151,14 +286,49 @@ impl Scheduler {
     pub fn new(budget: BudgetConfig) -> Scheduler {
         Scheduler {
             budget,
+            priority: Priority::default(),
             domains: HashMap::new(),
             hosts: HashMap::new(),
+            waiting: BinaryHeap::new(),
             ready: BinaryHeap::new(),
             seq: 0,
             queued_now: 0,
             in_flight: 0,
             stats: SchedulerStats::default(),
         }
+    }
+
+    pub fn with_priority(mut self, priority: Priority) -> Scheduler {
+        self.priority = priority;
+        self
+    }
+
+    /// A host's claim on the next free slot: its best URL's score plus the
+    /// coverage bonus. Zero for FIFO, so readiness order alone decides.
+    fn host_score(&self, h: &Host) -> i64 {
+        if self.priority == Priority::Fifo {
+            return 0;
+        }
+        let best = h.queue.peek().map_or(i64::MIN / 2, |q| q.score);
+        let coverage = if h.fetched == 0 {
+            NEW_HOST_BONUS
+        } else {
+            -PER_FETCHED_PENALTY * i64::from(h.fetched.min(10))
+        };
+        best + coverage
+    }
+
+    fn schedule(&mut self, host: &str) {
+        let Some(h) = self.hosts.get_mut(host) else {
+            return;
+        };
+        if h.in_flight || h.scheduled || h.queue.is_empty() {
+            return;
+        }
+        h.scheduled = true;
+        self.seq += 1;
+        self.waiting
+            .push(Reverse((h.not_before, self.seq, host.to_owned())));
     }
 
     pub fn stats(&self) -> SchedulerStats {
@@ -208,11 +378,20 @@ impl Scheduler {
             self.stats.dropped_blocked += 1;
             return Admit::Dropped;
         }
-        if d.admitted >= budget.max_pages {
-            self.stats.dropped_over_cap += 1;
-            return Admit::Dropped;
-        }
         if d.admitted >= budget.budget(d.referrers.len()) {
+            // Budget (or hard cap) full: under prioritization a better URL
+            // displaces the domain's worst URL that has not been fetched
+            // yet, so a capped domain gets its best pages rather than its
+            // first ones. The admitted count does not change.
+            if self.priority == Priority::Score && self.displace_worst(&task, now) {
+                self.stats.queued += 1;
+                return Admit::Queued;
+            }
+            let d = self.domains.entry(task.domain.clone()).or_default();
+            if d.admitted >= budget.max_pages {
+                self.stats.dropped_over_cap += 1;
+                return Admit::Dropped;
+            }
             if d.deferred.len() < budget.max_deferred {
                 d.deferred.push_back(task);
                 self.stats.deferred += 1;
@@ -225,6 +404,57 @@ impl Scheduler {
         self.enqueue(task, now);
         self.stats.queued += 1;
         Admit::Queued
+    }
+
+    /// If `task` scores higher than the lowest-scoring queued (unfetched)
+    /// URL of its domain, swap them: the displaced URL goes to the deferred
+    /// queue (or is dropped if that is full) and `task` takes its slot. The
+    /// domain's admitted count does not change.
+    fn displace_worst(&mut self, task: &Task, now: Instant) -> bool {
+        let score = url_priority(&task.url, task.depth);
+        let Some(d) = self.domains.get(&task.domain) else {
+            return false;
+        };
+        let mut worst: Option<(String, i64, u64)> = None;
+        for host in &d.hosts {
+            if let Some(h) = self.hosts.get(host) {
+                for q in h.queue.iter() {
+                    let worse = worst
+                        .as_ref()
+                        .is_none_or(|(_, s, seq)| (q.score, Reverse(q.seq)) < (*s, Reverse(*seq)));
+                    if worse {
+                        worst = Some((host.clone(), q.score, q.seq));
+                    }
+                }
+            }
+        }
+        let Some((host, worst_score, worst_seq)) = worst else {
+            return false;
+        };
+        if score <= worst_score {
+            return false;
+        }
+        let h = self.hosts.get_mut(&host).expect("host listed for domain");
+        let mut items = std::mem::take(&mut h.queue).into_vec();
+        let i = items
+            .iter()
+            .position(|q| q.seq == worst_seq)
+            .expect("worst item is queued");
+        let evicted = items.swap_remove(i).task;
+        h.queue = BinaryHeap::from(items);
+        self.queued_now -= 1;
+        self.stats.displaced += 1;
+
+        let max_deferred = self.budget.max_deferred;
+        let d = self.domains.get_mut(&task.domain).expect("domain exists");
+        if d.deferred.len() < max_deferred {
+            d.deferred.push_back(evicted);
+            self.stats.deferred += 1;
+        } else {
+            self.stats.dropped_over_cap += 1;
+        }
+        self.enqueue(task.clone(), now);
+        true
     }
 
     fn promote(&mut self, domain: &str, now: Instant) {
@@ -252,47 +482,63 @@ impl Scheduler {
             .or_default()
             .hosts
             .insert(host.clone());
+        let score = match self.priority {
+            Priority::Score => url_priority(&task.url, task.depth),
+            Priority::Fifo => 0,
+        };
+        self.seq += 1;
+        let seq = self.seq;
         let h = self.hosts.entry(host.clone()).or_insert_with(|| Host {
-            queue: VecDeque::new(),
+            queue: BinaryHeap::new(),
             in_flight: false,
             not_before: now,
-            in_heap: false,
+            scheduled: false,
+            fetched: 0,
             domain: task.domain.clone(),
         });
-        h.queue.push_back(task);
+        h.queue.push(Queued { score, seq, task });
         self.queued_now += 1;
-        if !h.in_flight && !h.in_heap {
-            h.in_heap = true;
-            let at = h.not_before;
-            self.seq += 1;
-            self.ready.push(Reverse((at, self.seq, host)));
-        }
+        self.schedule(&host);
     }
 
-    /// The next fetch whose host is idle and past its politeness delay.
+    /// The best fetch whose host is idle and past its politeness delay.
     pub fn poll(&mut self, now: Instant) -> Poll {
-        while let Some(Reverse((at, _, host))) = self.ready.peek() {
+        // Hosts whose wait is over join the ready set with their current score.
+        while let Some(Reverse((at, seq, _))) = self.waiting.peek() {
             if *at > now {
-                return Poll::Wait(*at);
+                break;
             }
-            let host = host.clone();
-            self.ready.pop();
+            let seq = *seq;
+            let Some(Reverse((_, _, host))) = self.waiting.pop() else {
+                break;
+            };
+            let Some(h) = self.hosts.get(&host) else {
+                continue;
+            };
+            let score = self.host_score(h);
+            self.ready.push((score, Reverse(seq), host));
+        }
+        while let Some((_, _, host)) = self.ready.pop() {
             let Some(h) = self.hosts.get_mut(&host) else {
                 continue;
             };
-            h.in_heap = false;
+            h.scheduled = false;
             if h.in_flight {
                 continue;
             }
-            let Some(task) = h.queue.pop_front() else {
+            let Some(q) = h.queue.pop() else {
                 continue;
             };
             h.in_flight = true;
+            h.fetched += 1;
             self.queued_now -= 1;
             self.in_flight += 1;
-            return Poll::Ready(task);
+            return Poll::Ready(q.task);
         }
-        Poll::Idle
+        match self.waiting.peek() {
+            Some(Reverse((at, _, _))) => Poll::Wait(*at),
+            None => Poll::Idle,
+        }
     }
 
     /// A fetch on `host` finished; it may be contacted again after `delay`.
@@ -305,12 +551,7 @@ impl Scheduler {
             self.in_flight -= 1;
         }
         h.not_before = now + delay;
-        if !h.queue.is_empty() && !h.in_heap {
-            h.in_heap = true;
-            self.seq += 1;
-            self.ready
-                .push(Reverse((h.not_before, self.seq, host.to_owned())));
-        }
+        self.schedule(host);
     }
 
     /// Drop everything queued for `host` (e.g. its Crawl-delay is beyond
@@ -547,5 +788,197 @@ mod tests {
         s.complete(&t.host, t0, Duration::ZERO);
         assert_eq!(s.poll(t0), Poll::Idle);
         assert_eq!(s.in_flight(), 0);
+    }
+
+    fn at(host: &str, path: &str, depth: u32) -> Task {
+        Task {
+            url: format!("https://{host}{path}"),
+            key: xxhash_rust::xxh3::xxh3_64(format!("{host}{path}").as_bytes()),
+            host: host.into(),
+            domain: host.into(),
+            depth,
+        }
+    }
+
+    #[test]
+    fn url_priority_heuristics() {
+        let p = url_priority;
+        assert!(
+            p("https://a.com/", 0) > p("https://a.com/about", 0),
+            "site root first"
+        );
+        assert!(
+            p("https://a.com/about", 0) > p("https://a.com/about", 1),
+            "shallower first"
+        );
+        assert!(
+            p("https://a.com/x", 1) > p("https://a.com/x?id=3", 1),
+            "query strings cost"
+        );
+        assert!(
+            p("https://a.com/a/b/c/d/e/f", 1) < p("https://a.com/a/b", 1),
+            "very deep paths cost"
+        );
+        for trap in [
+            "https://a.com/list?page=7",
+            "https://a.com/shop?sort=price&dir=asc",
+            "https://a.com/x?sessionid=abc",
+            "https://a.com/blog/page/12",
+            "https://a.com/2026/12/18/post",
+            "https://a.com/post?replytocom=99",
+        ] {
+            assert!(
+                p(trap, 1) <= p("https://a.com/x", 1) - 200,
+                "{trap} should rank as a trap"
+            );
+        }
+        assert!(
+            p("https://a.com/2026-plan", 1) > p("https://a.com/2026/12/", 1),
+            "a year in a slug is not a date archive"
+        );
+        assert_eq!(p("not a url", 2), 800);
+    }
+
+    #[test]
+    fn within_a_host_best_urls_come_first() {
+        let mut s = Scheduler::new(BudgetConfig::flat(100));
+        let t0 = Instant::now();
+        for (path, depth) in [
+            ("/list?page=2", 1),
+            ("/deep/a/b/c/d/e", 2),
+            ("/about", 1),
+            ("/", 0),
+        ] {
+            s.push(at("a.com", path, depth), t0);
+        }
+        let mut order = Vec::new();
+        while let Poll::Ready(t) = s.poll(t0) {
+            order.push(t.url.trim_start_matches("https://a.com").to_owned());
+            s.complete("a.com", t0, Duration::ZERO);
+        }
+        assert_eq!(order, ["/", "/about", "/deep/a/b/c/d/e", "/list?page=2"]);
+    }
+
+    #[test]
+    fn fifo_keeps_arrival_order() {
+        let mut s = Scheduler::new(BudgetConfig::flat(100)).with_priority(Priority::Fifo);
+        let t0 = Instant::now();
+        for (path, depth) in [("/list?page=2", 1), ("/about", 1), ("/", 0)] {
+            s.push(at("a.com", path, depth), t0);
+        }
+        let mut order = Vec::new();
+        while let Poll::Ready(t) = s.poll(t0) {
+            order.push(t.url.trim_start_matches("https://a.com").to_owned());
+            s.complete("a.com", t0, Duration::ZERO);
+        }
+        assert_eq!(order, ["/list?page=2", "/about", "/"]);
+    }
+
+    #[test]
+    fn coverage_bonus_favours_hosts_with_fewer_pages() {
+        let mut s = Scheduler::new(BudgetConfig::flat(100));
+        let t0 = Instant::now();
+        // big.com already has three pages fetched.
+        for i in 0..4 {
+            s.push(at("big.com", &format!("/p{i}"), 1), t0);
+        }
+        for _ in 0..3 {
+            let t = ready(s.poll(t0));
+            s.complete(&t.host, t0, Duration::ZERO);
+        }
+        // Now a new site arrives with a deeper (worse-scored) page.
+        s.push(at("new.org", "/some/where", 2), t0);
+        assert_eq!(
+            ready(s.poll(t0)).host,
+            "new.org",
+            "a site's first page beats another's fourth"
+        );
+        assert_eq!(ready(s.poll(t0)).host, "big.com");
+    }
+
+    #[test]
+    fn fifo_across_hosts_follows_readiness() {
+        let mut s = Scheduler::new(BudgetConfig::flat(100)).with_priority(Priority::Fifo);
+        let t0 = Instant::now();
+        for i in 0..2 {
+            s.push(at("big.com", &format!("/p{i}"), 1), t0);
+        }
+        let t = ready(s.poll(t0));
+        s.complete(&t.host, t0, Duration::ZERO);
+        s.push(at("new.org", "/", 0), t0);
+        assert_eq!(
+            ready(s.poll(t0)).host,
+            "big.com",
+            "FIFO: big.com was scheduled first"
+        );
+    }
+
+    #[test]
+    fn prioritisation_never_breaks_politeness() {
+        let mut s = Scheduler::new(BudgetConfig::flat(100));
+        let t0 = Instant::now();
+        s.push(at("a.com", "/", 0), t0);
+        s.push(at("a.com", "/about", 1), t0);
+        s.push(at("b.com", "/x?page=9", 3), t0);
+        let first = ready(s.poll(t0));
+        assert_eq!(first.url, "https://a.com/");
+        // a.com is in flight: the much worse b.com URL still goes next.
+        assert_eq!(ready(s.poll(t0)).host, "b.com");
+        assert_eq!(s.poll(t0), Poll::Idle);
+        s.complete("a.com", t0, Duration::from_secs(1));
+        assert_eq!(
+            s.poll(t0),
+            Poll::Wait(t0 + Duration::from_secs(1)),
+            "delay still applies"
+        );
+        assert_eq!(
+            ready(s.poll(t0 + Duration::from_secs(1))).url,
+            "https://a.com/about"
+        );
+    }
+
+    #[test]
+    fn a_capped_domain_keeps_its_best_urls_not_its_first() {
+        let mut s = Scheduler::new(BudgetConfig::flat(2));
+        let t0 = Instant::now();
+        assert_eq!(s.push(at("a.com", "/list?page=2", 1), t0), Admit::Queued);
+        assert_eq!(s.push(at("a.com", "/cal/2026/12/", 1), t0), Admit::Queued);
+        // Full. A clean page displaces the worst queued URL.
+        assert_eq!(s.push(at("a.com", "/about", 1), t0), Admit::Queued);
+        // Worse than everything queued: deferred... here dropped (flat has no deferral).
+        assert_eq!(
+            s.push(at("a.com", "/x?sort=a&page=3", 1), t0),
+            Admit::Dropped
+        );
+        assert_eq!(s.admitted("a.com"), 2, "the hard cap still holds");
+        assert_eq!(s.queued(), 2);
+        assert_eq!(s.stats().displaced, 1);
+        let mut got = Vec::new();
+        while let Poll::Ready(t) = s.poll(t0) {
+            got.push(t.url.trim_start_matches("https://a.com").to_owned());
+            s.complete("a.com", t0, Duration::ZERO);
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], "/about");
+    }
+
+    #[test]
+    fn fetched_urls_are_never_displaced() {
+        let mut s = Scheduler::new(BudgetConfig::flat(1));
+        let t0 = Instant::now();
+        s.push(at("a.com", "/list?page=2", 1), t0);
+        let t = ready(s.poll(t0)); // fetched: no longer queued
+        s.complete(&t.host, t0, Duration::ZERO);
+        assert_eq!(s.push(at("a.com", "/", 0), t0), Admit::Dropped);
+        assert_eq!(s.stats().displaced, 0);
+    }
+
+    #[test]
+    fn fifo_never_displaces() {
+        let mut s = Scheduler::new(BudgetConfig::flat(1)).with_priority(Priority::Fifo);
+        let t0 = Instant::now();
+        s.push(at("a.com", "/list?page=2", 1), t0);
+        assert_eq!(s.push(at("a.com", "/", 0), t0), Admit::Dropped);
+        assert_eq!(ready(s.poll(t0)).url, "https://a.com/list?page=2");
     }
 }

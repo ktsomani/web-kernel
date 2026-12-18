@@ -289,9 +289,11 @@ fn lines(path: PathBuf) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crawls_politely_classifies_and_refetches_conditionally() {
     let global = Arc::new(Gauge::default());
+    // 150 ms per response: long enough that host B's requests reliably
+    // overlap host A's even when the machine is busy running other tests.
     let a = serve(
         "127.0.0.1",
-        Duration::from_millis(30),
+        Duration::from_millis(150),
         Arc::clone(&global),
         site_a(),
     )
