@@ -73,6 +73,34 @@ Every number below is copied from command output on this machine; nothing is est
 
 Total KB is per pass over both pages, averaged over the 5 runs; blocked and pause counts are summed over runs. The fixture is local, so latency differences between modes are small. The byte and pause columns are the signal.
 
+**Real-world crawl.** 2026-12-18, against the [toscrape.com](https://toscrape.com) sandbox sites, which exist for crawler practice. Seeds were `books.toscrape.com/`, `quotes.toscrape.com/` and `quotes.toscrape.com/js/`. Settings: default 1 s politeness floor per host, user agent `drum-frontier/0.1 (+https://github.com/ktsomani/web-kernel)`, 120 page requests per run, 120-page cap on the shared `toscrape.com` domain, unsigned (no public key directory is hosted).
+
+| Metric | Run 1 | Run 2 |
+|:--|--:|--:|
+| page requests | 120 | 120 |
+| OK_HTML | 111 | 44 (39 with unchanged text) |
+| UNCHANGED_304 | 0 | 72 |
+| NEEDS_JS | 1 | 1 |
+| redirects | 8 | 3 |
+| fetch / HTTP errors | 0 / 0 | 0 / 0 |
+| robots.txt fetches | 2 | 0 |
+| wall-clock | 142.3 s | 103.7 s |
+
+- **Politeness on the live sites.** Both sites return 404 for robots.txt, which RFC 9309 treats as no restrictions. In `pages.jsonl`, no host ever got more than one request within the same second (72 pages from `books`, 40 from `quotes` in run 1). The 120-page domain cap rejected 606 of 726 newly found URLs.
+- **Revalidation.** `books.toscrape.com` sends `ETag` and `Last-Modified`: all 72 of its pages came back `304` in run 2. `quotes.toscrape.com` sends neither, so its 39 pages were downloaded again, and SimHash rated all 39 unchanged.
+- **The JS page.** `quotes.toscrape.com/js/` was classified NEEDS_JS (79 chars of text; scripts over half the document). cdp-escalator rendered it in hybrid mode to 1,485 chars with all ten quotes. Its links to later `/js/` pages exist only after JavaScript runs, so the crawler never saw them. Rendered pages do not feed links back into the frontier yet.
+
+`cdp-escalator --benchmark-modes` on that page, 3 runs, `--concurrency 1`:
+
+| Mode | P50 ms | P95 ms | Total KB | Bytes Saved % | Blocked (URL) | Blocked (ResType) | CDP Pauses | Text Match |
+|:--|--:|--:|--:|--:|--:|--:|--:|:--|
+| none | 3196 | 3589 | 272.3 | — | 0 | 0 | 0 | baseline |
+| url-only | 2344 | 2374 | 88.5 | 67.5 | 6 | 0 | 0 | ✓ 3/3 |
+| resource-only | 2334 | 2336 | 88.5 | 67.5 | 0 | 6 | 6 | ✓ 3/3 |
+| hybrid | 2226 | 2481 | 88.5 | 67.5 | 6 | 0 | 0 | ✓ 3/3 |
+
+The only blockable assets on this page are two `.css` files. URL patterns catch them inside Chromium, so hybrid never needs a CDP pause and the three blocking modes download the same bytes. The extensionless-CDN case from the fixture benchmark does not occur on this site.
+
 ## Key engineering decisions and bugs caught
 
 - **Crash-safe DRUM without a database.** Each bucket is merged sequentially: sorted batch + sorted `bucket_XX.bin` → `.tmp`, `sync_all()`, atomic rename, and only then are new URLs reported. Buffers are charged against a hard RAM ceiling and allocated once per bucket. An earlier version grew them by doubling and measured 110 MiB of process RSS under a 64 MiB ceiling, because the allocator kept every outgrown block.
