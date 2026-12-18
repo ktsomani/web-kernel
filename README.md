@@ -66,10 +66,10 @@ Every number below is copied from command output on this machine; nothing is est
 
 | Mode | P50 ms | P95 ms | Total KB | Bytes Saved % | Blocked (URL) | Blocked (ResType) | CDP Pauses | Text Match |
 |:--|--:|--:|--:|--:|--:|--:|--:|:--|
-| none | 864 | 946 | 1313.9 | — | 0 | 0 | 0 | baseline |
-| url-only | 882 | 950 | 883.2 | 32.8 | 30 | 0 | 0 | ✓ 10/10 |
-| resource-only | 756 | 925 | 121.3 | 90.8 | 0 | 40 | 40 | ✓ 10/10 |
-| hybrid | 775 | 942 | 3.7 | 99.7 | 30 | 20 | 20 | ✓ 10/10 |
+| none | 703 | 817 | 1313.9 | — | 0 | 0 | 0 | baseline |
+| url-only | 714 | 782 | 883.2 | 32.8 | 30 | 0 | 0 | ✓ 10/10 |
+| resource-only | 709 | 780 | 121.3 | 90.8 | 0 | 40 | 40 | ✓ 10/10 |
+| hybrid | 711 | 747 | 3.7 | 99.7 | 30 | 20 | 20 | ✓ 10/10 |
 
 Total KB is per pass over both pages, averaged over the 5 runs; blocked and pause counts are summed over runs. The fixture is local, so latency differences between modes are small. The byte and pause columns are the signal.
 
@@ -101,6 +101,50 @@ Total KB is per pass over both pages, averaged over the 5 runs; blocked and paus
 
 The only blockable assets on this page are two `.css` files. URL patterns catch them inside Chromium, so hybrid never needs a CDP pause and the three blocking modes download the same bytes. The extensionless-CDN case from the fixture benchmark does not occur on this site.
 
+**Many-domain crawl, FIFO vs prioritized.** 2026-12-18, seeds `https://<domain>/` for the top 2,000 domains of the [Tranco](https://tranco-list.eu) list (17 Dec 2026). Same settings for both runs: hard cap of 3 pages per registrable domain (no referrer bonus), 4,000 page requests max, one link hop, links followed only within seed domains, 64 requests in flight, default 1 s per-host floor, user agent as above. Run A used `--fifo`. Run B used the default prioritization and reused run A's robots.txt cache.
+
+| Crawler summary | Run A: FIFO | Run B: prioritized |
+|:--|--:|--:|
+| page requests (+ robots.txt) | 2,788 (+2,880) | 2,779 (+811) |
+| OK_HTML | 1,309 | 1,266 |
+| NEEDS_JS / SOFT_BLOCKED | 59 / 15 | 61 / 11 |
+| redirects | 1,141 | 1,147 |
+| HTTP errors / fetch errors | 246 / 7 | 265 / 23 |
+| robots disallowed (URLs) | 723 | 725 |
+| noindex | 31 | 26 |
+| queued URLs displaced by better ones | — | 320 |
+| wall-clock | 232.4 s | 184.9 s |
+
+What each run spent its page slots on, from `pages.jsonl`:
+
+| Metric | Run A: FIFO | Run B: prioritized |
+|:--|--:|--:|
+| hosts with ≥1 indexable OK_HTML page | 881 | 990 |
+| hosts with ≥2 | 240 | 154 |
+| indexable OK_HTML pages | 1,283 | 1,243 |
+| non-root pages fetched | 565 | 370 |
+| … with a query string | 8.3% | 3.0% |
+| … trap-like (pagination / sort / session / date archive) | 4.6% | 0.3% |
+| … deeper than 4 path segments | 1.8% | 0.3% |
+| … boilerplate (login / cart / privacy / terms) | 8.3% | 10.0% |
+
+- Prioritization spread the budget: 109 more sites got at least one indexable page, and trap-like URLs nearly disappeared. The cost is fewer second pages per site and 3% fewer pages overall. Boilerplate went *up*: the scoring has no notion of login or legal pages.
+- This is one run of each mode against a live web that changed between runs (fetch errors 7 vs 23), so treat the differences as indicative, not statistically tested.
+- Politeness: in both runs no host got more than one page request within the same second (962 and 1,075 hosts in `pages.jsonl`). Run B still fetched 811 robots.txt files: "unreachable" results are cached for only 10 minutes so they get retried, and run B reached some different hosts through different pages and redirects.
+- The run found a design flaw that unit tests had not: the per-domain cap was applied when a URL was admitted, so a capped domain got its *first* 3 URLs whatever the scheduler preferred. Over-budget URLs now displace the domain's worst unfetched URL, which is where the 320 displacements come from.
+
+**cdp-escalator on run B's 60 NEEDS_JS pages** (one hybrid render each, 4 at a time), before and after fixing two bugs that this crawl exposed:
+
+| Status | Before | After |
+|:--|--:|--:|
+| RENDERED | 17 | 23 |
+| STILL_EMPTY | 34 | 36 |
+| ERROR | 9 | 1 |
+
+- 8 of the 9 errors were `Execution context was destroyed`: the page navigated itself mid-poll. Hydration polling now waits for the new document and continues; booking.com and binance.com report `recovered from 1 mid-poll navigation`. The remaining error is a renderer crash.
+- archive.org rendered 822 KB and yielded 0 characters: its content lives in shadow DOM, which `innerText` does not enter. Extraction now walks open shadow roots and slots when the normal pass finds little text: archive.org now gives 164 characters, still under the 250-character threshold.
+- Many STILL_EMPTY pages are genuinely sparse first screens: Google's homepage, a Kahoot PIN prompt, SSO logins, logged-out app shells. Two pages went from RENDERED to STILL_EMPTY between the two renders (auth0 marketplace, naver). The fixes only add text, so that change came from the live sites.
+
 ## Key engineering decisions and bugs caught
 
 - **Crash-safe DRUM without a database.** Each bucket is merged sequentially: sorted batch + sorted `bucket_XX.bin` → `.tmp`, `sync_all()`, atomic rename, and only then are new URLs reported. Buffers are charged against a hard RAM ceiling and allocated once per bucket. An earlier version grew them by doubling and measured 110 MiB of process RSS under a 64 MiB ceiling, because the allocator kept every outgrown block.
@@ -108,17 +152,18 @@ The only blockable assets on this page are two `.css` files. URL patterns catch 
 - **Fixed re-crawl starvation behind `304` hubs.** A `304` has no body, so an unchanged hub hid every page behind it on re-crawls. Revisit state (`delta.tsv`) now stores URLs, and a regression test covers it. Redirects are never followed inline: `Location` goes back through `url_norm` → DRUM → scheduler → `RobotsCache` like any link.
 - **No CAPTCHA false positives on short real articles.** Widget signals (a reCAPTCHA div, a challenge script) count only on pages under 250 characters of text; bot-wall wording counts up to 1,500. A domain is dropped after 2 bot walls. Nothing attempts a bypass: walls are recorded and passed through as `SKIPPED_BOT_WALL`.
 - **Never more permissive than the site meant.** robots.txt: a group for our crawler wins outright; without one, a URL must be allowed by `*` *and* by any Googlebot/Bingbot groups, so "block everyone, admit Googlebot" keeps us out. `noindex` (meta robots, a meta tag naming our crawler, or `X-Robots-Tag`) is honored: the page is still fetched and its links followed, but it is written as a tombstone (`"noindex": true`, no text) and never sent for rendering.
+- **Prioritized scheduling with displacement.** Within a host, URLs are scored (shallow and clean first; pagination, sort/session parameters and date archives last). Across hosts, a coverage bonus shrinks with each page already fetched from a host. When a domain's page budget is full, a better URL replaces its worst unfetched one, so the cap buys a domain's best pages rather than its first. Politeness is untouched, and `--fifo` keeps arrival order for A/B runs.
 - **Hybrid raw-CDP blocking.** `Network.setBlockedURLs` with `urlPatterns` blocks inside Chromium (no IPC). `Fetch.enable` is scoped to Image/Font/Media/Stylesheet at the request stage, which catches extensionless CDN assets. `serviceWorkers: "block"` stops service workers from bypassing both, and `page.route()` is never used. In the table above, hybrid needs half of resource-only's CDP pauses (20 vs 40).
 
 ## Reproduce
 
 ```sh
-# Rust: 163 tests with all features; 76 in the default 3-dependency build
+# Rust: 172 tests with all features; 76 in the default 3-dependency build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
 
-# TypeScript: 14 end-to-end tests against a local Node server
+# TypeScript: 16 end-to-end tests against a local Node server
 cd cdp-escalator && npm ci && npx playwright install chromium && npm test && cd ..
 
 # Build, crawl the fixture twice (signed), benchmark the four CDP modes

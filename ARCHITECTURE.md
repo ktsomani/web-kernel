@@ -20,4 +20,4 @@ The system today is one process with one coordinator task that owns all state (D
 - cdp-escalator applies the same check to the rendered DOM. A page that turns into a challenge after JavaScript runs is recorded as `POST_JS_BLOCKED`, not as content.
 - Bot walls are never rendered or retried around. The domain is dropped after 2.
 
-**Known gaps at this size.** Robots.txt fetch failures disallow the host for 10 minutes rather than retrying sooner. Text extraction in the crawler is a small purpose-built scanner, not a full HTML parser. Crawls are only verified on Windows.
+**Known gaps at this size.** URL scoring has no notion of boilerplate (login, cart, legal pages), which took 10% of non-root fetches in the 2,000-domain run. Robots.txt fetch failures disallow the host for 10 minutes rather than retrying sooner. Text extraction in the crawler is a small purpose-built scanner, not a full HTML parser. Crawls are only verified on Windows.

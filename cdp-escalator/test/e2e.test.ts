@@ -180,6 +180,24 @@ describe("post-JS challenge", () => {
   });
 });
 
+describe("real-web regressions", () => {
+  it("reads text inside open shadow roots and slots, skipping hidden parts", async () => {
+    const r = await renderUrl(browser, `${server.base}/shadow`, "NEEDS_JS", { ...OPTS, blockMode: "hybrid" });
+    assert.equal(r.status, "RENDERED", r.reason ?? "");
+    assert.equal(r.title, "Shadow article");
+    assert.ok(r.text.startsWith("Slotted heading\n"), r.text.slice(0, 80));
+    for (const p of ARTICLE.paragraphs) assert.ok(r.text.includes(p));
+    assert.ok(!r.text.includes("HIDDEN SHADOW TEXT"));
+  });
+
+  it("follows a client-side redirect instead of failing", async () => {
+    const r = await renderUrl(browser, `${server.base}/jsredirect`, "NEEDS_JS", { ...OPTS, blockMode: "hybrid" });
+    assert.equal(r.status, "RENDERED", r.reason ?? "");
+    assert.equal(r.text, ARTICLE_TEXT);
+    assert.match(r.reason ?? "", /^ended at http:\/\/127\.0\.0\.1:\d+\/spa/);
+  });
+});
+
 describe("lifecycle", () => {
   it("a hung tab is cut off by the timeouts and its context closed", async () => {
     const before = browser.contexts().length;

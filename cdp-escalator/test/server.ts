@@ -141,6 +141,32 @@ export async function startServer(): Promise<TestServer> {
         return send(200, "application/json", JSON.stringify(ARTICLE));
       case "/challenge":
         return send(200, "text/html; charset=utf-8", html(`<div id="root"></div><script>${CHALLENGE_JS}</script>`));
+      case "/shadow":
+        // Content lives in a web component's shadow root (as on archive.org),
+        // with a light-DOM heading projected through a <slot>.
+        return send(
+          200,
+          "text/html; charset=utf-8",
+          html(
+            `<story-card><h2 slot="head">Slotted heading</h2></story-card><script>
+             customElements.define('story-card', class extends HTMLElement {
+               connectedCallback() {
+                 const root = this.attachShadow({ mode: 'open' });
+                 root.innerHTML = '<article><slot name="head"></slot>' +
+                   ${JSON.stringify(ARTICLE.paragraphs.map((p) => `<p>${p}</p>`).join(""))} +
+                   '<p style="display:none">HIDDEN SHADOW TEXT</p></article>';
+               }
+             });
+             document.title = 'Shadow article';
+             </script>`,
+          ),
+        );
+      case "/jsredirect":
+        return send(
+          200,
+          "text/html; charset=utf-8",
+          html(`<p>Redirecting…</p><script>setTimeout(() => { location.href = '/spa'; }, 150);</script>`),
+        );
       case "/hang":
         return send(200, "text/html; charset=utf-8", html("<p>loading</p><script>while (true) {}</script>"));
       default:
