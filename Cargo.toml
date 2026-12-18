@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/drum-frontier"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+url = "2.5"
+psl = "2"
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
+# Benchmark-only (feature `bench-cc` of drum-frontier):
+flate2 = "1.1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Crawl pipeline only (feature `crawl` of drum-frontier):
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
+sha2 = "0.11"
+base64 = "0.23"

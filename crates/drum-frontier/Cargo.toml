@@ -1,0 +1,26 @@
+[package]
+name = "drum-frontier"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Crawl frontier primitives: URL canonicalization, politeness keys, and dedup hashing."
+
+[features]
+# `drum-frontier bench-cc`: DRUM vs SQLite on Common Crawl CDX files. Off by
+# default so the library itself never pulls in a database or gzip crate.
+bench-cc = ["dep:flate2", "dep:rusqlite"]
+# `crawl` module and `drum-frontier crawl`: async, polite fetching with
+# robots.txt, per-domain budgets, conditional GETs and RFC 9421 signing.
+crawl = ["dep:tokio", "dep:reqwest", "dep:ed25519-dalek", "dep:sha2", "dep:base64"]
+
+[dependencies]
+url.workspace = true
+psl.workspace = true
+xxhash-rust.workspace = true
+flate2 = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }

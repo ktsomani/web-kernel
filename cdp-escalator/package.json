@@ -1,0 +1,26 @@
+{
+  "name": "cdp-escalator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Render drum-frontier NEEDS_JS pages in headless Chromium with raw-CDP resource blocking; never touches SOFT_BLOCKED pages.",
+  "type": "module",
+  "bin": {
+    "cdp-escalator": "dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit",
+    "start": "node dist/src/cli.js",
+    "test": "tsc -p . && node --test --test-concurrency=1 \"dist/test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "playwright": "1.65.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  }
+}

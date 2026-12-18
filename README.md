@@ -1,0 +1,115 @@
+# web-kernel
+
+`web-kernel` is a single-node web crawler built around a zero-database Rust frontier, **`drum-frontier`**: IRLbot-style DRUM deduplication on disk, with 3 dependencies in its default build. It crawls politely (robots.txt, one request in flight per host, per-domain budgets, signed requests) and classifies every page. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP; pages behind bot walls are never rendered.
+
+```mermaid
+flowchart LR
+    S[seeds / links / redirects] --> N[url_norm<br/>canonical URL + xxh3 key]
+    N --> D[(DRUM disk buckets<br/>bucket_XX.bin)]
+    D -->|unseen only| Q[RobotsCache +<br/>per-host scheduler +<br/>STAR/BEAST budgets]
+    Q --> F[HTTP fetcher<br/>conditional GET,<br/>RFC 9421 / Web Bot Auth]
+    F --> C{Classifier}
+    C -->|OK_HTML| P[pages.jsonl + links]
+    P --> N
+    C -->|304| V[delta.tsv revisit state]
+    C -->|NEEDS_JS / SOFT_BLOCKED| E[escalate.jsonl]
+    E --> X{cdp-escalator}
+    X -->|SOFT_BLOCKED| W[SKIPPED_BOT_WALL<br/>no request]
+    X -->|NEEDS_JS| H[hybrid CDP pool<br/>setBlockedURLs + scoped Fetch]
+    H --> R[escalated_results.jsonl]
+```
+
+## Benchmarks
+
+Every number below is copied from command output on this machine; nothing is estimated.
+
+> 13th Gen Intel Core i7-1355U (12 logical cores), 7 GiB RAM, Windows 11 Home 10.0.26300 (MINGW64), rustc 1.100.1, Node 22.17.0, Playwright 1.65.2 / Chromium 159.0.8154.6. Release builds.
+
+**DRUM vs SQLite on real Common Crawl data.** `bench-cc`, first 100 MB of `CC-MAIN-2026-47/indexes/cdx-00000.gz` (1,118,206 CDX lines), 64 MiB RAM cap per engine, each engine in its own process:
+
+| Engine | URLs processed | Unique URLs | Wall-clock (s) | URLs/s | Peak RSS (MiB) | On-disk (MiB) |
+|:--|--:|--:|--:|--:|--:|--:|
+| gunzip + parse + url_norm only (floor) | 1,118,197 | — | 3.19 | 350,760 | 5.6 | 0.0 |
+| DRUM (K=16 auto, 64 MiB buffers) | 1,118,197 | 1,095,151 | 4.07 | 274,598 | 50.8 | 8.4 |
+| SQLite (WAL, INTEGER PRIMARY KEY, 64 MiB cache) | 1,118,197 | 1,095,151 | 8.11 | 137,881 | 25.7 | 16.2 |
+
+**DRUM at 5M synthetic URLs.** `bench-synth --count 5000000 --ram-mb 64`, 40% duplicates in four spellings that url_norm must merge:
+
+| Metric | Result |
+|:--|:--|
+| Throughput | 372,868 URLs/s end to end; 2,207,240 URLs/s inside DRUM |
+| Unique | 2,998,294, equal to what the generator minted |
+| Duplicates | 2,001,706 (763,733 in-batch, 1,237,973 on disk) = 40.0% |
+| Merge passes | 96 (81.8 MiB written in total) |
+| Disk | 23,986,352 bytes = 8 × unique |
+| DRUM peak RAM | 67,108,856 bytes, under the 67,108,864-byte ceiling |
+| Process peak RSS | 67.2 MiB |
+
+**Crawl, then re-crawl.** `scripts/run_hybrid_bench.sh` against the bundled fixture site, with signed requests:
+
+| Metric | Run 1 | Run 2 |
+|:--|--:|--:|
+| page requests | 9 | 7 |
+| OK_HTML | 5 | 0 |
+| UNCHANGED_304 | 0 | 5 |
+| NEEDS_JS | 2 | 2 |
+| SOFT_BLOCKED | 1 | 0 |
+| redirects | 1 | 0 |
+| robots disallowed | 1 | 0 |
+| robots.txt fetches | 1 | 0 |
+
+- Run 2's hub page answers `304`, so it has no links to follow; the five pages behind it are still revalidated (all `304`) from persisted revisit state. robots.txt comes from the disk cache.
+- Run 1 took 61.5 s and run 2 took 1.3 s. Most of run 1 is the crawler's default 60 s backoff on a host after it serves a bot wall (`/wall`).
+- The fixture server's own log: `/private/admin` (robots `Disallow`) got 0 requests; `/wall` got 1 from the crawler and 0 from cdp-escalator.
+
+**CDP block modes.** `cdp-escalator --benchmark-modes` on run 1's two NEEDS_JS pages, 5 runs, a fresh browser context per render:
+
+| Mode | P50 ms | P95 ms | Total KB | Bytes Saved % | Blocked (URL) | Blocked (ResType) | CDP Pauses | Text Match |
+|:--|--:|--:|--:|--:|--:|--:|--:|:--|
+| none | 864 | 946 | 1313.9 | — | 0 | 0 | 0 | baseline |
+| url-only | 882 | 950 | 883.2 | 32.8 | 30 | 0 | 0 | ✓ 10/10 |
+| resource-only | 756 | 925 | 121.3 | 90.8 | 0 | 40 | 40 | ✓ 10/10 |
+| hybrid | 775 | 942 | 3.7 | 99.7 | 30 | 20 | 20 | ✓ 10/10 |
+
+Total KB is per pass over both pages, averaged over the 5 runs; blocked and pause counts are summed over runs. The fixture is local, so latency differences between modes are small. The byte and pause columns are the signal.
+
+## Key engineering decisions and bugs caught
+
+- **Crash-safe DRUM without a database.** Each bucket is merged sequentially: sorted batch + sorted `bucket_XX.bin` → `.tmp`, `sync_all()`, atomic rename, and only then are new URLs reported. Buffers are charged against a hard RAM ceiling and allocated once per bucket. An earlier version grew them by doubling and measured 110 MiB of process RSS under a 64 MiB ceiling, because the allocator kept every outgrown block.
+- **Web Bot Auth signing, checked against `draft-ietf-webbotauth-httpsig-protocol-01` (Oct 2026).** Ed25519 RFC 9421 signatures with a Structured Field Dictionary `Signature-Agent` (`sig1="https://…"`), the member covered as `"signature-agent";key="sig1"`, `tag="web-bot-auth"`, and `expires` capped at 24 h (default 5 min). Unit tests reproduce the RFC 9421 §B.2.6 signature and the RFC 8037 thumbprint exactly.
+- **Fixed re-crawl starvation behind `304` hubs.** A `304` has no body, so an unchanged hub hid every page behind it on re-crawls. Revisit state (`delta.tsv`) now stores URLs, and a regression test covers it. Redirects are never followed inline: `Location` goes back through `url_norm` → DRUM → scheduler → `RobotsCache` like any link.
+- **No CAPTCHA false positives on short real articles.** Widget signals (a reCAPTCHA div, a challenge script) count only on pages under 250 characters of text; bot-wall wording counts up to 1,500. A domain is dropped after 2 bot walls. Nothing attempts a bypass: walls are recorded and passed through as `SKIPPED_BOT_WALL`.
+- **Hybrid raw-CDP blocking.** `Network.setBlockedURLs` with `urlPatterns` blocks inside Chromium (no IPC). `Fetch.enable` is scoped to Image/Font/Media/Stylesheet at the request stage, which catches extensionless CDN assets. `serviceWorkers: "block"` stops service workers from bypassing both, and `page.route()` is never used. In the table above, hybrid needs half of resource-only's CDP pauses (20 vs 40).
+
+## Reproduce
+
+```sh
+# Rust: 151 tests with all features; 76 in the default 3-dependency build
+cargo test --all-features
+cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+
+# TypeScript: 14 end-to-end tests against a local Node server
+cd cdp-escalator && npm ci && npx playwright install chromium && npm test && cd ..
+
+# Build, crawl the fixture twice (signed), benchmark the four CDP modes
+scripts/run_hybrid_bench.sh
+scripts/run_hybrid_bench.sh --seeds my-permitted-urls.txt --user-agent "mybot/1.0 (+https://me.example/bot)"
+
+# DRUM alone, and DRUM vs SQLite on a free Common Crawl slice
+cargo run --release -p drum-frontier -- bench-synth --count 5000000 --ram-mb 64
+curl -fL -r 0-104857599 -o cdx-00000-100mb.gz \
+  https://data.commoncrawl.org/cc-index/collections/CC-MAIN-2026-47/indexes/cdx-00000.gz
+cargo run --release -p drum-frontier --features bench-cc -- bench-cc cdx-00000-100mb.gz --ram-mb 64
+```
+
+Needs Rust, Node ≥ 22, npm and `openssl` (for the throwaway signing key, created under `/tmp` and deleted when the script exits). The script honors `CARGO_TARGET_DIR`. A first build compiles reqwest/rustls (and bundled SQLite for `bench-cc`), so it takes longer than later runs.
+
+## Layout
+
+```
+crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, classify), CLI
+cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOCKED through
+scripts/                run_hybrid_bench.sh, fixture-server.mjs
+ARCHITECTURE.md         single-node limits and the path to 100M+ pages/day
+```

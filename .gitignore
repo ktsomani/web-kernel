@@ -1,0 +1,26 @@
+# Build artifacts
+target/
+node_modules/
+dist/
+
+# Crawl and benchmark outputs (DRUM buckets, delta state, JSONL, CDX shards)
+*.bin
+*.bin.tmp
+*.tsv
+*.tsv.tmp
+*.jsonl
+*.gz
+*.robots
+drum.meta
+crawl-out/
+bench-out/
+
+# Keys: never commit signing material
+*.pem
+*.key
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
