@@ -17,7 +17,12 @@
 //! the network I/O and report back over a channel.
 //!
 //! Politeness, in order of precedence:
-//! - robots.txt `Disallow` is always honoured;
+//! - robots.txt `Disallow` is always honoured (our own group, else the
+//!   strictest of `*` and the Googlebot/Bingbot groups);
+//! - `noindex` (meta robots or `X-Robots-Tag`, generic or addressed to
+//!   our product token) is honoured: the page is written to `pages.jsonl`
+//!   as a tombstone with `"noindex": true` and no text, and is not sent for
+//!   rendering; its links are still followed unless it also says nofollow;
 //! - each host gets at most one request at a time, then waits
 //!   `max(politeness_floor, Crawl-delay)`; hosts asking for more than
 //!   `max_crawl_delay` are skipped rather than crawled faster;
@@ -55,7 +60,7 @@ use url::Url;
 
 use crate::drum::{Drum, DrumConfig};
 use crate::url_norm::{normalize, resolve, NormalizedUrl};
-use classify::{classify, Classified, PageClass};
+use classify::{classify_as, Classified, PageClass};
 use delta::{same_content, simhash, DeltaStore, Validators};
 use robots::{RobotsCache, RobotsFetch, MAX_ROBOTS_BYTES};
 use scheduler::{Admit, BudgetConfig, Poll, Scheduler, Task};
@@ -163,6 +168,8 @@ pub struct CrawlStats {
     pub deferred: u64,
     pub dropped_by_budget: u64,
     pub domains_blocked: u64,
+    /// Pages that asked not to be indexed (written as tombstones).
+    pub noindex: u64,
 }
 
 // ---- Worker ------------------------------------------------------------------
@@ -339,7 +346,7 @@ async fn fetch(shared: Arc<Shared>, task: Task, prior: Option<Validators>) -> Re
     let outcome = match status {
         304 => Outcome::Page {
             status,
-            page: classify(304, &resp_headers, ""),
+            page: classify_as(304, &resp_headers, "", &cfg.product_token()),
             etag: prior.as_ref().and_then(|p| p.etag.clone()),
             last_modified: prior.as_ref().and_then(|p| p.last_modified.clone()),
             links: Vec::new(),
@@ -361,7 +368,7 @@ async fn fetch(shared: Arc<Shared>, task: Task, prior: Option<Validators>) -> Re
                 {
                     Ok(Ok(body)) => {
                         let html = String::from_utf8_lossy(&body);
-                        let page = classify(status, &resp_headers, &html);
+                        let page = classify_as(status, &resp_headers, &html, &cfg.product_token());
                         let base = page
                             .base
                             .as_deref()
@@ -587,8 +594,14 @@ impl Coordinator {
                         }
                     }
                 }
+                if page.noindex {
+                    self.stats.noindex += 1;
+                }
                 self.write_page(&task, status, &page, sh, changed, fetched)?;
-                if page.class.escalate() {
+                // Rendering a page only to withhold its text is wasted work;
+                // bot walls are still recorded.
+                let render_wanted = !(page.noindex && page.class == PageClass::NeedsJs);
+                if page.class.escalate() && render_wanted {
                     self.write_escalation(&task, status, &page, fetched)?;
                 }
                 if page.class == PageClass::OkHtml {
@@ -621,12 +634,14 @@ impl Coordinator {
             None => s.push_str("null"),
         }
         s.push_str(&format!(
-            ",\"text_chars\":{},\"simhash\":\"{sh:016x}\",\"changed\":{},\"depth\":{},\"fetched\":{fetched},\"text\":",
+            ",\"text_chars\":{},\"simhash\":\"{sh:016x}\",\"changed\":{},\"depth\":{},\"fetched\":{fetched},\"noindex\":{},\"text\":",
             p.text_chars,
             changed.map_or("null".to_owned(), |c| c.to_string()),
-            t.depth
+            t.depth,
+            p.noindex
         ));
-        json_str(&mut s, &p.text);
+        // A noindex row is a tombstone: downstream drops any stored copy.
+        json_str(&mut s, if p.noindex { "" } else { &p.text });
         s.push_str("}\n");
         self.pages.write_all(s.as_bytes())
     }

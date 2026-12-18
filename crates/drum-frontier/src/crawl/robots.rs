@@ -3,15 +3,23 @@
 //! Parsing follows RFC 9309:
 //!
 //! - groups start with one or more `user-agent` lines; the groups whose
-//!   user-agent matches our product token (case-insensitively) are merged;
-//!   if none match, the `*` groups are used; if there are none, all is allowed;
+//!   user-agent matches our product token (case-insensitively) are merged,
+//!   and when they exist they are the only rules that apply;
 //! - `allow` / `disallow` patterns support `*` and a trailing `$`; the
 //!   longest matching pattern wins, and `allow` wins a tie;
 //! - an empty `disallow` is no rule; `/robots.txt` itself is always allowed;
 //! - only the first 500 KiB are parsed.
 //!
+//! **Without a group for us** RFC 9309 says to use `*`. We go further and
+//! also honour the groups a site wrote for the major search engines
+//! (Googlebot, Bingbot): a URL is allowed only if `*` *and* each of those
+//! groups allow it, and the largest `crawl-delay` among them applies. A site
+//! that keeps search engines out of `/private` meant crawlers in general,
+//! and a site that blocks `*` but admits Googlebot did not admit us. We are
+//! never more permissive than plain RFC 9309.
+//!
 //! `crawl-delay` (not in RFC 9309, but widely used) is read from the same
-//! group.
+//! groups.
 //!
 //! Fetch outcomes are handled as RFC 9309 §2.3.1 says: a 2xx body is parsed;
 //! any 4xx except 429 means "no restrictions"; a 429, a 5xx or a network
@@ -42,12 +50,18 @@ struct Rule {
     pattern: String,
 }
 
+/// Search-engine product tokens whose groups we also honour when a site has
+/// no group for us (see the module docs).
+pub const SEARCH_ENGINE_AGENTS: &[&str] = &["googlebot", "bingbot"];
+
 /// The rules that apply to us for one origin.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RobotsRules {
-    rules: Vec<Rule>,
+    /// Rule sets that must *all* allow a URL (one set when the site has a
+    /// group for us).
+    groups: Vec<Vec<Rule>>,
     disallow_all: bool,
-    /// `crawl-delay` from our group, in seconds, if any.
+    /// `crawl-delay` in seconds: the largest among the applicable groups.
     pub crawl_delay: Option<f64>,
 }
 
@@ -55,7 +69,7 @@ impl RobotsRules {
     /// No robots.txt (or a 4xx): everything allowed.
     pub fn allow_all() -> RobotsRules {
         RobotsRules {
-            rules: Vec::new(),
+            groups: Vec::new(),
             disallow_all: false,
             crawl_delay: None,
         }
@@ -64,7 +78,7 @@ impl RobotsRules {
     /// robots.txt unreachable: nothing allowed.
     pub fn disallow_all() -> RobotsRules {
         RobotsRules {
-            rules: Vec::new(),
+            groups: Vec::new(),
             disallow_all: true,
             crawl_delay: None,
         }
@@ -76,15 +90,15 @@ impl RobotsRules {
         let body = truncate_at_char(body, MAX_ROBOTS_BYTES);
         let token = token.to_ascii_lowercase();
 
-        let mut ours = Group::default();
-        let mut star = Group::default();
-        let mut matched_ours = false;
-        let mut matched_star = false;
+        // Slot 0: us; slot 1: `*`; then one slot per search engine.
+        let slots = 2 + SEARCH_ENGINE_AGENTS.len();
+        let mut groups: Vec<Group> = (0..slots).map(|_| Group::default()).collect();
+        let mut matched = vec![false; slots];
 
-        // The group being read: which agents it names, and whether a rule
-        // line has been seen (a user-agent line after a rule starts a new group).
-        let mut agents_ours = false;
-        let mut agents_star = false;
+        // The group being read: which slots its user-agent lines named, and
+        // whether a rule line has been seen (a user-agent line after a rule
+        // starts a new group).
+        let mut naming = vec![false; slots];
         let mut in_rules = false;
 
         for raw in body.lines() {
@@ -97,23 +111,29 @@ impl RobotsRules {
             match key.as_str() {
                 "user-agent" => {
                     if in_rules {
-                        agents_ours = false;
-                        agents_star = false;
+                        naming.iter_mut().for_each(|n| *n = false);
                         in_rules = false;
                     }
                     let agent = value.to_ascii_lowercase();
-                    if agent == "*" {
-                        agents_star = true;
-                        matched_star = true;
-                    } else if agent_matches(&agent, &token) {
-                        agents_ours = true;
-                        matched_ours = true;
+                    let slot = if agent == "*" {
+                        Some(1)
+                    } else if !token.is_empty() && agent_matches(&agent, &token) {
+                        Some(0)
+                    } else {
+                        SEARCH_ENGINE_AGENTS
+                            .iter()
+                            .position(|se| agent_matches(&agent, se))
+                            .map(|i| 2 + i)
+                    };
+                    if let Some(s) = slot {
+                        naming[s] = true;
+                        matched[s] = true;
                     }
                 }
                 "allow" | "disallow" | "crawl-delay" => {
                     in_rules = true;
-                    for (on, group) in [(agents_ours, &mut ours), (agents_star, &mut star)] {
-                        if on {
+                    for (s, group) in groups.iter_mut().enumerate() {
+                        if naming[s] {
                             group.add(&key, value);
                         }
                     }
@@ -122,17 +142,28 @@ impl RobotsRules {
             }
         }
 
-        let group = if matched_ours {
-            ours
-        } else if matched_star {
-            star
+        // Our own group wins outright; otherwise every one of `*` and the
+        // search-engine groups that exist must allow a URL.
+        let chosen: Vec<Group> = if matched[0] {
+            vec![groups.swap_remove(0)]
         } else {
-            Group::default()
+            groups
+                .into_iter()
+                .enumerate()
+                .filter(|(s, _)| *s >= 1 && matched[*s])
+                .map(|(_, g)| g)
+                .collect()
         };
+        let crawl_delay = chosen
+            .iter()
+            .filter_map(|g| g.crawl_delay)
+            .fold(None, |acc: Option<f64>, d| {
+                Some(acc.map_or(d, |a| a.max(d)))
+            });
         RobotsRules {
-            rules: group.rules,
+            groups: chosen.into_iter().map(|g| g.rules).collect(),
             disallow_all: false,
-            crawl_delay: group.crawl_delay,
+            crawl_delay,
         }
     }
 
@@ -149,25 +180,31 @@ impl RobotsRules {
             Some(q) => format!("{path}?{q}"),
             None => path.to_owned(),
         };
-        let mut best: Option<(usize, bool)> = None;
-        for rule in &self.rules {
-            if pattern_matches(&rule.pattern, &target) {
-                let len = rule.pattern.len();
-                let better = match best {
-                    None => true,
-                    Some((l, allow)) => len > l || (len == l && rule.allow && !allow),
-                };
-                if better {
-                    best = Some((len, rule.allow));
-                }
-            }
-        }
-        best.is_none_or(|(_, allow)| allow)
+        self.groups.iter().all(|rules| group_allows(rules, &target))
     }
 
     pub fn is_disallow_all(&self) -> bool {
         self.disallow_all
     }
+}
+
+/// RFC 9309 matching within one group: the longest matching pattern
+/// decides, `allow` wins a tie, and no match means allowed.
+fn group_allows(rules: &[Rule], target: &str) -> bool {
+    let mut best: Option<(usize, bool)> = None;
+    for rule in rules {
+        if pattern_matches(&rule.pattern, target) {
+            let len = rule.pattern.len();
+            let better = match best {
+                None => true,
+                Some((l, allow)) => len > l || (len == l && rule.allow && !allow),
+            };
+            if better {
+                best = Some((len, rule.allow));
+            }
+        }
+    }
+    best.is_none_or(|(_, allow)| allow)
 }
 
 #[derive(Default)]
@@ -467,10 +504,66 @@ Disallow: /tmp
 
     #[test]
     fn falls_back_to_star_group() {
-        let r = rules("User-agent: googlebot\nDisallow: /\n\nUser-agent: *\nDisallow: /search\nCrawl-delay: 4\n");
+        let r = rules("User-agent: otherbot\nDisallow: /\n\nUser-agent: *\nDisallow: /search\nCrawl-delay: 4\n");
         assert!(!ok(&r, "/search?q=x"));
-        assert!(ok(&r, "/"));
+        assert!(ok(&r, "/"), "groups for unrelated bots do not apply");
         assert_eq!(r.crawl_delay, Some(4.0));
+    }
+
+    #[test]
+    fn search_engine_restrictions_apply_when_we_have_no_group() {
+        // `*` allows everything, but the owner kept search engines out of
+        // /private: we stay out too.
+        let r = rules("User-agent: *\nAllow: /\n\nUser-agent: Googlebot\nDisallow: /private\n");
+        assert!(!ok(&r, "/private/x"));
+        assert!(ok(&r, "/public"));
+        // Bingbot's restrictions count as well, independently.
+        let r = rules("User-agent: *\nDisallow:\n\nUser-agent: bingbot\nDisallow: /beta\n");
+        assert!(!ok(&r, "/beta"));
+        assert!(ok(&r, "/"));
+    }
+
+    #[test]
+    fn admitting_only_search_engines_does_not_admit_us() {
+        // A common pattern: block everyone, let the big engines in.
+        let r = rules("User-agent: *\nDisallow: /\n\nUser-agent: Googlebot\nAllow: /\n\nUser-agent: Bingbot\nAllow: /\n");
+        assert!(!ok(&r, "/"));
+        assert!(!ok(&r, "/article"));
+    }
+
+    #[test]
+    fn a_search_engine_group_alone_still_applies() {
+        // No `*` group at all: RFC 9309 alone would allow everything.
+        let r = rules("User-agent: Googlebot\nDisallow: /drafts\nCrawl-delay: 2\n");
+        assert!(!ok(&r, "/drafts/1"));
+        assert!(ok(&r, "/"));
+        assert_eq!(r.crawl_delay, Some(2.0));
+    }
+
+    #[test]
+    fn our_own_group_overrides_search_engine_and_star_groups() {
+        let r = rules(
+            "User-agent: *\nDisallow: /\n\nUser-agent: Googlebot\nDisallow: /private\n\n\
+             User-agent: drum-frontier\nAllow: /\nCrawl-delay: 1\n",
+        );
+        assert!(
+            ok(&r, "/private/x"),
+            "a site that names us gets exactly what it says"
+        );
+        assert_eq!(r.crawl_delay, Some(1.0));
+    }
+
+    #[test]
+    fn largest_crawl_delay_among_applicable_groups_wins() {
+        let r = rules("User-agent: *\nCrawl-delay: 1\n\nUser-agent: Googlebot\nCrawl-delay: 5\n\nUser-agent: Bingbot\nCrawl-delay: 3\n");
+        assert_eq!(r.crawl_delay, Some(5.0));
+    }
+
+    #[test]
+    fn a_group_naming_star_and_a_search_engine_applies_to_both() {
+        let r = rules("User-agent: *\nUser-agent: Googlebot\nDisallow: /shared\n");
+        assert!(!ok(&r, "/shared"));
+        assert!(ok(&r, "/"));
     }
 
     #[test]

@@ -191,6 +191,7 @@ fn run(args: &[String]) -> Result<(), String> {
     println!("  HTTP errors        {}", s.http_errors);
     println!("  fetch errors       {}", s.fetch_errors);
     println!("  robots disallowed  {}", s.robots_disallowed);
+    println!("  noindex            {}", s.noindex);
     println!("  crawl-delay skips  {}", s.skipped_crawl_delay);
     println!(
         "  links              {} seen, {} new URLs, {} deferred, {} over budget",

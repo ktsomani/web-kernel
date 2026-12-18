@@ -1,6 +1,6 @@
 # web-kernel
 
-`web-kernel` is a single-node web crawler built around a zero-database Rust frontier, **`drum-frontier`**: IRLbot-style DRUM deduplication on disk, with 3 dependencies in its default build. It crawls politely (robots.txt, one request in flight per host, per-domain budgets, signed requests) and classifies every page. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP; pages behind bot walls are never rendered.
+`web-kernel` is a single-node web crawler built around a zero-database Rust frontier, **`drum-frontier`**: IRLbot-style DRUM deduplication on disk, with 3 dependencies in its default build. It crawls politely (robots.txt, `noindex`, one request in flight per host, per-domain budgets, signed requests) and classifies every page. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP; pages behind bot walls are never rendered.
 
 ```mermaid
 flowchart LR
@@ -107,12 +107,13 @@ The only blockable assets on this page are two `.css` files. URL patterns catch 
 - **Web Bot Auth signing, checked against `draft-ietf-webbotauth-httpsig-protocol-01` (Oct 2026).** Ed25519 RFC 9421 signatures with a Structured Field Dictionary `Signature-Agent` (`sig1="https://…"`), the member covered as `"signature-agent";key="sig1"`, `tag="web-bot-auth"`, and `expires` capped at 24 h (default 5 min). Unit tests reproduce the RFC 9421 §B.2.6 signature and the RFC 8037 thumbprint exactly.
 - **Fixed re-crawl starvation behind `304` hubs.** A `304` has no body, so an unchanged hub hid every page behind it on re-crawls. Revisit state (`delta.tsv`) now stores URLs, and a regression test covers it. Redirects are never followed inline: `Location` goes back through `url_norm` → DRUM → scheduler → `RobotsCache` like any link.
 - **No CAPTCHA false positives on short real articles.** Widget signals (a reCAPTCHA div, a challenge script) count only on pages under 250 characters of text; bot-wall wording counts up to 1,500. A domain is dropped after 2 bot walls. Nothing attempts a bypass: walls are recorded and passed through as `SKIPPED_BOT_WALL`.
+- **Never more permissive than the site meant.** robots.txt: a group for our crawler wins outright; without one, a URL must be allowed by `*` *and* by any Googlebot/Bingbot groups, so "block everyone, admit Googlebot" keeps us out. `noindex` (meta robots, a meta tag naming our crawler, or `X-Robots-Tag`) is honored: the page is still fetched and its links followed, but it is written as a tombstone (`"noindex": true`, no text) and never sent for rendering.
 - **Hybrid raw-CDP blocking.** `Network.setBlockedURLs` with `urlPatterns` blocks inside Chromium (no IPC). `Fetch.enable` is scoped to Image/Font/Media/Stylesheet at the request stage, which catches extensionless CDN assets. `serviceWorkers: "block"` stops service workers from bypassing both, and `page.route()` is never used. In the table above, hybrid needs half of resource-only's CDP pauses (20 vs 40).
 
 ## Reproduce
 
 ```sh
-# Rust: 151 tests with all features; 76 in the default 3-dependency build
+# Rust: 163 tests with all features; 76 in the default 3-dependency build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings

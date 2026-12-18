@@ -67,10 +67,100 @@ pub struct Classified {
     pub links: Vec<String>,
     /// `<base href>`, if the page set one.
     pub base: Option<String>,
+    /// The page asked not to be indexed (meta robots or X-Robots-Tag).
+    /// Its text is withheld; it is still fetched and its links followed
+    /// unless it also says nofollow.
+    pub noindex: bool,
 }
 
-/// Classify a response. `headers` are (lower-case name, value) pairs.
+/// Indexing directives a page set for us.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Directives {
+    pub noindex: bool,
+    pub nofollow: bool,
+}
+
+impl Directives {
+    fn add(&mut self, list: &str) {
+        for d in list.split(',').map(|d| d.trim().to_ascii_lowercase()) {
+            match d.as_str() {
+                "noindex" => self.noindex = true,
+                "nofollow" => self.nofollow = true,
+                "none" => {
+                    self.noindex = true;
+                    self.nofollow = true;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Directives that carry a value after a colon, so a leading `word:` in
+/// an X-Robots-Tag is not necessarily a user-agent prefix.
+const VALUED_DIRECTIVES: &[&str] = &[
+    "unavailable_after",
+    "max-snippet",
+    "max-image-preview",
+    "max-video-preview",
+];
+
+/// `X-Robots-Tag` headers that apply to us: unprefixed ones, and ones
+/// prefixed with our product token (`drum-frontier: noindex`). Headers
+/// addressed to other bots (`googlebot: noindex`) are ignored.
+pub fn header_directives(headers: &[(String, String)], token: &str) -> Directives {
+    let mut d = Directives::default();
+    for (_, value) in headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-robots-tag"))
+    {
+        let (agent, list) = match value.split_once(':') {
+            Some((a, rest))
+                if !a.trim().is_empty()
+                    && !a.contains([',', ' '])
+                    && !VALUED_DIRECTIVES.contains(&a.trim().to_ascii_lowercase().as_str()) =>
+            {
+                (Some(a.trim().to_ascii_lowercase()), rest)
+            }
+            _ => (None, value.as_str()),
+        };
+        if agent
+            .as_deref()
+            .is_none_or(|a| !token.is_empty() && a == token)
+        {
+            d.add(list);
+        }
+    }
+    d
+}
+
+/// `<meta name="robots">` and `<meta name="<our token>">` directives.
+pub fn meta_directives(meta: &[(String, String)], token: &str) -> Directives {
+    let mut d = Directives::default();
+    for (name, content) in meta {
+        if name == "robots" || (!token.is_empty() && name == token) {
+            d.add(content);
+        }
+    }
+    d
+}
+
+/// Classify a response as a generic crawler (only unprefixed and
+/// `robots` directives apply). `headers` are (lower-case name, value) pairs.
 pub fn classify(status: u16, headers: &[(String, String)], body: &str) -> Classified {
+    classify_as(status, headers, body, "")
+}
+
+/// Classify a response for the crawler whose robots product token is
+/// `token`, so bot-specific meta tags and X-Robots-Tag headers count.
+pub fn classify_as(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+    token: &str,
+) -> Classified {
+    let token = token.to_ascii_lowercase();
+    let mut dir = header_directives(headers, &token);
     if status == 304 {
         return Classified {
             class: PageClass::Unchanged304,
@@ -80,9 +170,13 @@ pub fn classify(status: u16, headers: &[(String, String)], body: &str) -> Classi
             reasons: vec!["304 Not Modified"],
             links: Vec::new(),
             base: None,
+            noindex: dir.noindex,
         };
     }
     let page = extract(body);
+    let from_meta = meta_directives(&page.meta, &token);
+    dir.noindex |= from_meta.noindex;
+    dir.nofollow |= from_meta.nofollow;
     let text_chars = page.text.chars().count();
     let lower = body.to_ascii_lowercase();
     let header = |name: &str| {
@@ -136,6 +230,7 @@ pub fn classify(status: u16, headers: &[(String, String)], body: &str) -> Classi
             reasons,
             links: Vec::new(),
             base: None,
+            noindex: dir.noindex,
         };
     }
 
@@ -157,6 +252,7 @@ pub fn classify(status: u16, headers: &[(String, String)], body: &str) -> Classi
                 reasons,
                 links: Vec::new(),
                 base: None,
+                noindex: dir.noindex,
             };
         }
     }
@@ -167,8 +263,9 @@ pub fn classify(status: u16, headers: &[(String, String)], body: &str) -> Classi
         text: page.text,
         text_chars,
         reasons,
-        links: page.links,
+        links: if dir.nofollow { Vec::new() } else { page.links },
         base: page.base,
+        noindex: dir.noindex,
     }
 }
 
@@ -243,6 +340,8 @@ pub struct Extracted {
     /// `<base href>`, if any.
     pub base: Option<String>,
     pub script_bytes: usize,
+    /// Every `<meta name=... content=...>` pair, lower-cased.
+    pub meta: Vec<(String, String)>,
 }
 
 const SKIP_CONTENT: &[&str] = &[
@@ -352,6 +451,10 @@ pub fn extract(html: &str) -> Extracted {
                 }
                 "base" if out.base.is_none() => out.base = attr(attrs, "href"),
                 "meta" => {
+                    if let (Some(n), Some(c)) = (attr(attrs, "name"), attr(attrs, "content")) {
+                        out.meta
+                            .push((n.to_ascii_lowercase(), c.to_ascii_lowercase()));
+                    }
                     let is_robots =
                         attr(attrs, "name").is_some_and(|n| n.eq_ignore_ascii_case("robots"));
                     let content = attr(attrs, "content")
@@ -628,5 +731,108 @@ mod tests {
         assert!(e.links.is_empty());
         assert_eq!(extract("<div unterminated").text, "");
         assert_eq!(extract("").text, "");
+    }
+}
+
+#[cfg(test)]
+mod noindex_tests {
+    use super::*;
+
+    const ARTICLE: &str = "<p>The committee published its findings after a year of hearings, interviews and \
+        site visits across the region, recommending new maintenance schedules and an independent safety office \
+        with public quarterly updates on every open repair order.</p><a href=\"/next\">next</a>";
+
+    fn page(head: &str) -> String {
+        format!("<html><head><title>Report</title>{head}</head><body><article>{ARTICLE}</article></body></html>")
+    }
+
+    fn hdr(v: &str) -> Vec<(String, String)> {
+        vec![("x-robots-tag".to_owned(), v.to_owned())]
+    }
+
+    #[test]
+    fn meta_robots_noindex_keeps_links() {
+        let c = classify(
+            200,
+            &[],
+            &page("<meta name=\"robots\" content=\"noindex\">"),
+        );
+        assert_eq!(c.class, PageClass::OkHtml);
+        assert!(c.noindex);
+        assert_eq!(
+            c.links,
+            ["/next"],
+            "noindex alone does not stop link discovery"
+        );
+        let none = classify(200, &[], &page("<meta name=\"ROBOTS\" content=\"NONE\">"));
+        assert!(
+            none.noindex && none.links.is_empty(),
+            "none = noindex, nofollow"
+        );
+    }
+
+    #[test]
+    fn meta_for_our_token_only_counts_for_us() {
+        let html = page("<meta name=\"drum-frontier\" content=\"noindex, nofollow\">");
+        assert!(
+            !classify(200, &[], &html).noindex,
+            "generic classification ignores bot-specific tags"
+        );
+        let c = classify_as(200, &[], &html, "drum-frontier");
+        assert!(c.noindex && c.links.is_empty());
+        let other = page("<meta name=\"googlebot\" content=\"noindex\">");
+        assert!(!classify_as(200, &[], &other, "drum-frontier").noindex);
+    }
+
+    #[test]
+    fn x_robots_tag_header() {
+        let tok = "drum-frontier";
+        assert!(classify_as(200, &hdr("noindex"), &page(""), tok).noindex);
+        assert!(classify_as(200, &hdr("NoIndex, NoFollow"), &page(""), tok)
+            .links
+            .is_empty());
+        assert!(!classify_as(200, &hdr("googlebot: noindex"), &page(""), tok).noindex);
+        assert!(classify_as(200, &hdr("drum-frontier: noindex"), &page(""), tok).noindex);
+        assert!(
+            !classify_as(
+                200,
+                &hdr("unavailable_after: 25 Jun 2030 15:00:00 PST"),
+                &page(""),
+                tok
+            )
+            .noindex
+        );
+        assert!(!classify_as(200, &hdr("max-snippet: 20, noarchive"), &page(""), tok).noindex);
+        let both = vec![
+            ("x-robots-tag".to_owned(), "googlebot: nofollow".to_owned()),
+            ("X-Robots-Tag".to_owned(), "none".to_owned()),
+        ];
+        let c = classify_as(200, &both, &page(""), tok);
+        assert!(
+            c.noindex && c.links.is_empty(),
+            "every applicable header counts"
+        );
+    }
+
+    #[test]
+    fn noindex_survives_on_304_and_other_classes() {
+        assert!(classify_as(304, &hdr("noindex"), "", "x").noindex);
+        let shell = "<html><head><meta name=\"robots\" content=\"noindex\"></head><body><div id=\"root\"></div>\
+                     <script id=\"__NEXT_DATA__\">{}</script></body></html>";
+        let c = classify(200, &[], shell);
+        assert_eq!(c.class, PageClass::NeedsJs);
+        assert!(c.noindex);
+    }
+
+    #[test]
+    fn directive_parsing_edge_cases() {
+        let mut d = Directives::default();
+        d.add(" noarchive ,nosnippet");
+        assert_eq!(d, Directives::default());
+        assert_eq!(header_directives(&hdr(""), "x"), Directives::default());
+        assert_eq!(
+            meta_directives(&[("description".into(), "noindex".into())], "x"),
+            Directives::default()
+        );
     }
 }

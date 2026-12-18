@@ -536,3 +536,83 @@ async fn recrawl_reaches_pages_behind_an_unchanged_hub() {
     assert_eq!(third.page_requests, 1);
     let _ = fs::remove_dir_all(&out);
 }
+
+/// noindex (meta, bot-specific meta, X-Robots-Tag) and the search-engine
+/// robots.txt fallback, end to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn honours_noindex_and_search_engine_robots_groups() {
+    let global = Arc::new(Gauge::default());
+    let body = |head: &str, extra: &str| {
+        html(format!(
+            "<html><head><title>T</title>{head}</head><body><article><p>{}</p>{extra}</article></body></html>",
+            "Plain paragraph text about the harbour bridge repairs and the new cycle lane. ".repeat(6)
+        ))
+    };
+    let site: Handler = Arc::new(move |path, _| {
+        match path {
+        "/robots.txt" => html("User-agent: *\nAllow: /\n\nUser-agent: Googlebot\nDisallow: /search-only\n"),
+        "/" => body(
+            "",
+            "<a href=\"/hidden\">a</a><a href=\"/hdr\">b</a><a href=\"/botonly\">c</a><a href=\"/otherbot\">d</a>\
+             <a href=\"/shell\">e</a><a href=\"/search-only\">f</a>",
+        ),
+        "/hidden" => body("<meta name=\"robots\" content=\"noindex\">", "<a href=\"/behind\">behind</a>"),
+        "/hdr" => {
+            let mut r = body("", "");
+            r.headers.push(("x-robots-tag", "noindex".into()));
+            r
+        }
+        "/botonly" => body("<meta name=\"drum-frontier\" content=\"noindex\">", ""),
+        "/otherbot" => body("<meta name=\"googlebot\" content=\"noindex\">", ""),
+        "/shell" => html(
+            "<html><head><meta name=\"robots\" content=\"noindex\"></head><body><div id=\"root\"></div>\
+             <script id=\"__NEXT_DATA__\">{}</script></body></html>",
+        ),
+        "/behind" | "/search-only" => body("", ""),
+        _ => status(404),
+    }
+    });
+    let s = serve("127.0.0.1", Duration::ZERO, global, site).await;
+    let out = out_dir("noindex");
+    let stats = crawl(test_config(&out), &[format!("{}/", s.base)])
+        .await
+        .unwrap();
+
+    // robots.txt: Googlebot's Disallow applies to us (we have no group).
+    assert_eq!(s.count("/search-only"), 0);
+    assert_eq!(stats.robots_disallowed, 1);
+
+    // noindex pages are fetched, recorded as tombstones, links still followed.
+    assert_eq!(stats.noindex, 4, "hidden, hdr, botonly, shell");
+    assert_eq!(
+        s.count("/behind"),
+        1,
+        "links on a noindex page are still followed"
+    );
+    let pages = lines(out.join("pages.jsonl"));
+    let row = |p: &str| {
+        pages
+            .iter()
+            .find(|l| l.contains(&format!("\"url\":\"{}{p}\"", s.base)))
+            .unwrap_or_else(|| panic!("no row for {p}"))
+            .clone()
+    };
+    for p in ["/hidden", "/hdr", "/botonly"] {
+        let r = row(p);
+        assert!(
+            r.contains("\"noindex\":true") && r.ends_with("\"text\":\"\"}"),
+            "{p}: {r}"
+        );
+    }
+    assert!(
+        row("/otherbot").contains("\"noindex\":false"),
+        "googlebot-only noindex is not for us"
+    );
+    assert!(row("/otherbot").contains("Plain paragraph text"));
+    assert!(row("/behind").contains("\"noindex\":false"));
+
+    // The noindex JS shell is not sent for rendering.
+    assert!(row("/shell").contains("\"class\":\"NEEDS_JS\""));
+    assert!(lines(out.join("escalate.jsonl")).is_empty());
+    let _ = fs::remove_dir_all(&out);
+}
