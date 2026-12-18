@@ -113,3 +113,7 @@ cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOC
 scripts/                run_hybrid_bench.sh, fixture-server.mjs
 ARCHITECTURE.md         single-node limits and the path to 100M+ pages/day
 ```
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.

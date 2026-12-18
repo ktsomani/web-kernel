@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Render drum-frontier NEEDS_JS pages in headless Chromium with raw-CDP resource blocking; never touches SOFT_BLOCKED pages.",
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "bin": {
     "cdp-escalator": "dist/src/cli.js"
