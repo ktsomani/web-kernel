@@ -14,7 +14,7 @@ bench-cc = ["dep:flate2", "dep:rusqlite"]
 crawl = ["dep:tokio", "dep:reqwest", "dep:ed25519-dalek", "dep:sha2", "dep:base64"]
 # `drum-frontier serve`: the Live Inspector HTTP API (SSE), with SSRF guard
 # and rate limits. Includes `crawl`.
-serve = ["crawl", "dep:axum", "dep:tokio-stream", "dep:serde_json"]
+serve = ["crawl", "tokio/process", "tokio/fs", "dep:axum", "dep:tokio-stream", "dep:serde_json", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-rustls", "dep:rustls-platform-verifier"]
 
 [dependencies]
 url.workspace = true
@@ -30,3 +30,8 @@ base64 = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }

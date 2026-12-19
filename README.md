@@ -147,31 +147,29 @@ What each run spent its page slots on, from `pages.jsonl`:
 
 ## Live Inspector API
 
-`drum-frontier serve` (feature `serve`) runs one URL through the crawler's own code and streams each stage back as Server-Sent Events. My [site](https://ktsomani.github.io) has a front end for it.
+`drum-frontier serve` (feature `serve`; the Docker image installs it as `web-kernel`) runs one URL through the crawler's own modules and streams each stage as Server-Sent Events. My [site](https://ktsomani.github.io) has a front end for it.
 
 ```sh
-cargo run --release -p drum-frontier --features serve -- serve --port 8080
+cargo run --release -p drum-frontier --features serve -- serve
 curl -N 'http://localhost:8080/api/inspect?url=https://www.google.com/search?q=crawler'
+curl http://localhost:8080/api/health   # {"status":"ok","cdp_enabled":false,"version":"0.1.0"}
 ```
 
 | Event | What runs |
 |---|---|
-| `validation` | `url_norm`, DNS, SSRF guard, per-host cooldown; reports the dedup key and its DRUM bucket |
-| `robots` | robots.txt fetch and the RFC 9309 decision, with the matching `Disallow`/`Allow` rule and group |
-| `signature` | RFC 9421 / Web Bot Auth headers for the page request, verified against the public key |
-| `fetch` | one GET: status, TTFB, content type, bytes (redirects reported, never followed) |
-| `frontier` | links resolved and deduplicated by `url_norm` key, trap URLs dropped by the scheduler's rules |
-| `extract` | the escalation classifier: class, title, clean text (withheld for `noindex`) |
-| `done` | `ok`, `polite_stop` (0 page requests), `ssrf_blocked`, `cooldown`, `redirect`, `not_html`, … |
+| `validation` | `url_norm`; scheme and port rule; timed DNS; SSRF check on every resolved address |
+| `robots` | robots.txt (redirects followed and re-checked) and the RFC 9309 decision: matched `Allow`/`Disallow` rule, group, `Crawl-delay` |
+| `signature` | RFC 9421 / Web Bot Auth headers for the page request: `Signature-Input`, `Signature`, Ed25519 `keyid`, `verified_locally` |
+| `fetch` | pinned GET with DNS/TCP/TLS/TTFB/total timings, up to 3 redirect hops (each re-validated), `X-Robots-Tag` and meta robots, the classifier's JS decision (`http_only`, `cdp_escalated`, `cdp_skipped_disabled`) and CDP blocking stats |
+| `frontier` | `url_norm` canonical URL, links deduplicated by key, crawl-trap URLs dropped with reasons, DRUM bucket |
+| `extract` | clean text preview (4 KiB), extracted bytes, signal-to-HTML ratio |
+| `done` / `error` | `done`: `ok`, `polite_stop` (0 page requests), `not_html`. `error`: `{ code, message }`, e.g. `ssrf_blocked`, `port_not_allowed`, `too_many_redirects`, `body_too_large`, `timeout` |
 
 The server fetches URLs that strangers choose, so it is locked down:
-- Only `http`/`https` on ports 80 and 443.
-- Every resolved address is checked: loopback, RFC 1918, link-local (cloud metadata), CGNAT, ULA, NAT64 of those, and more.
-- The connection is pinned to the checked address, so DNS rebinding can't swap it.
-- Per-IP limit (`429` + `Retry-After`), a global concurrency cap (`503`), a cooldown per target host, a body cap and a 20 s timeout.
-- CORS only for the listed origins.
-
-`Dockerfile` and `fly.toml` deploy it; the signing key comes from the `INSPECT_SIGN_KEY_PEM` secret, never the image.
+- **Resolve, then pin.** Only `http`/`https` on ports 80 and 443. DNS is resolved once and every address is checked: loopback, RFC 1918, link-local (cloud metadata), CGNAT, unspecified, multicast, ULA, and IPv4-mapped and NAT64 forms of those. The inspector's own HTTP/1.1 client connects to the checked address and nothing else, so DNS rebinding cannot swap it. Redirects are followed by hand, and every hop goes through the same checks.
+- **Rendering is fenced too.** With `ENABLE_CDP=true`, one page at a time is rendered by `cdp-escalator --pin-host host=ip`. Chromium can then reach only that host at that address: other names do not resolve, and every other request (IP literals, loopback) goes to a proxy that refuses it. A test shows a page reaching an internal server without the pin and failing with it.
+- **Limits.** 2 MiB body cap (the read aborts), 8 s per inspection, 3 at once, a per-target-host cooldown, and 5 uncached inspections per client per 10 minutes (`429` + `Retry-After`; `Fly-Client-IP` is trusted only on Fly). Finished inspections are cached for 5 minutes (256 entries, LRU) and replayed without contacting the site.
+- **Config** via `PORT`, `ALLOWED_ORIGINS` (CORS allowlist), `ENABLE_CDP`, `CDP_ESCALATOR` and `INSPECT_SIGN_KEY_PEM`. `Dockerfile` and `fly.toml` run it on one 512 MB machine with CDP off.
 
 ## Key engineering decisions and bugs caught
 
@@ -186,12 +184,12 @@ The server fetches URLs that strangers choose, so it is locked down:
 ## Reproduce
 
 ```sh
-# Rust: 185 tests with all features; 76 in the default 3-dependency build
+# Rust: 195 tests with all features; 76 in the default 3-dependency build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
 
-# TypeScript: 16 end-to-end tests against a local Node server
+# TypeScript: 19 end-to-end tests against local Node servers
 cd cdp-escalator && npm ci && npx playwright install chromium && npm test && cd ..
 
 # Build, crawl the fixture twice (signed), benchmark the four CDP modes

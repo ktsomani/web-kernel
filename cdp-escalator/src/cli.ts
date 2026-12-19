@@ -7,6 +7,7 @@ import { chromium } from "playwright";
 
 import { benchmarkModes } from "./benchmark.js";
 import { BLOCK_MODES, isBlockMode, type BlockMode } from "./blocking.js";
+import { parsePin, pinnedChromiumArgs } from "./pin.js";
 import { escalateFile, parseEscalateJsonl } from "./pipeline.js";
 import { DEFAULT_RENDER, type RenderOptions } from "./render.js";
 
@@ -26,6 +27,8 @@ options:
   --settle-ms N            text must be stable this long      (default 300)
   --user-agent UA          send this User-Agent (include a contact URL)
   --include-text           also write the extracted text
+  --pin-host HOST=IP       confine Chromium to HOST at IP; every other request
+                           fails (for servers rendering untrusted URLs)
   --benchmark-modes        compare all four block modes on the NEEDS_JS URLs
                            and print a Markdown table (no output file)
   --benchmark-runs N       passes per mode for the benchmark  (default 3)
@@ -39,6 +42,8 @@ interface Args {
   includeText: boolean;
   benchmark: boolean;
   runs: number;
+  /** Confine Chromium to this host at this address (see pin.ts). */
+  pin: { host: string; ip: string } | null;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -50,6 +55,7 @@ function parseArgs(argv: string[]): Args {
     includeText: false,
     benchmark: false,
     runs: 3,
+    pin: null,
   };
   const int = (flag: string, v: string | undefined, min = 1): number => {
     const n = Number(v);
@@ -82,6 +88,7 @@ function parseArgs(argv: string[]): Args {
       case "--settle-ms": a.render.settleMs = int(flag, val(), 10); break;
       case "--user-agent": a.render.userAgent = val(); break;
       case "--include-text": a.includeText = true; break;
+      case "--pin-host": a.pin = parsePin(val()); break;
       case "--benchmark-modes": a.benchmark = true; break;
       case "--benchmark-runs": a.runs = int(flag, val()); break;
       default: throw new Error(`unknown option ${flag}\n\n${USAGE}`);
@@ -111,7 +118,9 @@ async function main(): Promise<void> {
     return;
   }
 
+  const pin = a.pin;
   const { results, parseErrors } = await escalateFile(a.input, a.output, {
+    ...(pin ? { launch: () => chromium.launch({ headless: true, args: pinnedChromiumArgs(pin.host, pin.ip) }) } : {}),
     render: a.render,
     concurrency: a.concurrency,
     includeText: a.includeText,

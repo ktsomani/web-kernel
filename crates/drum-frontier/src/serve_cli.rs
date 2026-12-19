@@ -1,36 +1,45 @@
 //! `drum-frontier serve`: run the Live Inspector API.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use drum_frontier::crawl::signing::HttpSigner;
-use drum_frontier::inspect::{serve, InspectConfig};
+use drum_frontier::inspect::{serve, CdpConfig, InspectConfig};
 
 const USAGE: &str = "\
 usage: drum-frontier serve [options]
 
-Serve the Live Inspector API: GET /api/inspect?url=... streams each crawl
+Serve the Live Inspector API. GET /api/inspect?url=... streams each crawl
 stage (validation, robots, signature, fetch, frontier, extract) as
-Server-Sent Events. Private and loopback targets are refused, only ports
-80/443 are fetched, redirects are not followed, and clients are rate-limited.
+Server-Sent Events; GET /api/health reports status. Private and loopback
+targets are refused on every redirect hop, only ports 80/443 are fetched,
+and uncached inspections are rate-limited per client.
+
+environment (flags below override):
+  PORT                   port to listen on                  (default 8080)
+  ALLOWED_ORIGINS        comma-separated CORS origins
+                         (default https://ktsomani.github.io,
+                          http://localhost:3100,http://localhost:3000)
+  ENABLE_CDP             true: render NEEDS_JS pages with cdp-escalator,
+                         one at a time                      (default false)
+  CDP_ESCALATOR          cdp-escalator/dist/src/cli.js      (needed with ENABLE_CDP)
+  CDP_NODE               Node.js executable                 (default node)
+  INSPECT_SIGN_KEY_PEM   Ed25519 PEM text for RFC 9421 signatures
+  FLY_APP_NAME           set by Fly.io; then Fly-Client-IP is trusted
 
 options:
-  --bind ADDR                address to listen on      (default 127.0.0.1)
-  --port N                   port                      (default 8080)
-  --allow-origin URL         browser origin allowed by CORS; repeatable
-                             (default http://localhost:3000 and
-                             https://ktsomani.github.io)
-  --per-ip-per-minute N      inspections per client IP (default 6)
+  --bind ADDR                address to listen on          (default 127.0.0.1)
+  --port N
+  --allow-origin URL         CORS origin; repeatable, replaces ALLOWED_ORIGINS
+  --rate-limit N             uncached inspections per client per 10 min (default 5)
   --host-cooldown-secs S     gap between inspections of one host (default 10)
-  --max-concurrent N         inspections at once       (default 4)
-  --sign-key FILE.pem        Ed25519 key for RFC 9421 signatures
-                             (or set INSPECT_SIGN_KEY_PEM to the PEM text)
+  --sign-key FILE.pem        signing key file (instead of INSPECT_SIGN_KEY_PEM)
   --signature-agent URL      Web Bot Auth key directory (https)
-  --trust-fly-client-ip      take the client IP from Fly-Client-IP
-                             (only when running behind Fly.io's proxy)
-  --dev-allow-private        LOCAL TESTING ONLY: allow private addresses
-                             and any port
+  --trust-fly-client-ip      trust Fly-Client-IP even without FLY_APP_NAME
+  --dev-allow IP:PORT        LOCAL FIXTURES ONLY: exempt this exact address
+                             from the SSRF and port rules; repeatable
 ";
 
 pub fn main(args: &[String]) -> ExitCode {
@@ -47,13 +56,21 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let mut cfg = InspectConfig::default();
     let mut bind = "127.0.0.1".to_owned();
-    let mut port: u16 = 8080;
+    let mut port: u16 = match env("PORT") {
+        Some(p) => p.trim().parse().map_err(|e| format!("PORT={p}: {e}"))?,
+        None => 8080,
+    };
     let mut origins: Vec<String> = Vec::new();
     let mut key_path: Option<String> = None;
     let mut agent: Option<String> = None;
+    cfg.trust_fly_client_ip = env("FLY_APP_NAME").is_some();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut val = || {
@@ -71,24 +88,32 @@ fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "--port out of range".to_string())?
             }
             "--allow-origin" => origins.push(val()?),
-            "--per-ip-per-minute" => cfg.per_ip_per_minute = num(val()?)?.max(1) as usize,
+            "--rate-limit" => cfg.rate_limit = num(val()?)?.max(1) as usize,
             "--host-cooldown-secs" => cfg.host_cooldown = Duration::from_secs(num(val()?)?),
-            "--max-concurrent" => cfg.max_concurrent = num(val()?)?.max(1) as usize,
             "--sign-key" => key_path = Some(val()?),
             "--signature-agent" => agent = Some(val()?),
             "--trust-fly-client-ip" => cfg.trust_fly_client_ip = true,
-            "--dev-allow-private" => cfg.dev_allow_private = true,
+            "--dev-allow" => {
+                let v = val()?;
+                cfg.allow_exact
+                    .push(v.parse().map_err(|e| format!("--dev-allow {v}: {e}"))?);
+            }
             other => return Err(format!("unknown option `{other}`\n\n{USAGE}")),
         }
     }
     if !origins.is_empty() {
         cfg.allowed_origins = origins;
+    } else if let Some(list) = env("ALLOWED_ORIGINS") {
+        cfg.allowed_origins = list
+            .split(',')
+            .map(|o| o.trim().trim_end_matches('/').to_owned())
+            .filter(|o| !o.is_empty())
+            .collect();
     }
+
     let pem = match key_path {
         Some(p) => Some(std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?),
-        None => std::env::var("INSPECT_SIGN_KEY_PEM")
-            .ok()
-            .filter(|s| !s.trim().is_empty()),
+        None => env("INSPECT_SIGN_KEY_PEM"),
     };
     if let Some(pem) = pem {
         let mut signer = HttpSigner::from_pem(&pem).map_err(|e| format!("signing key: {e}"))?;
@@ -100,10 +125,27 @@ fn run(args: &[String]) -> Result<(), String> {
     } else if agent.is_some() {
         return Err("--signature-agent needs a signing key".into());
     } else {
-        eprintln!("note: no signing key; requests will be unsigned");
+        eprintln!("note: no signing key; page requests will be unsigned");
     }
-    if cfg.dev_allow_private {
-        eprintln!("WARNING: --dev-allow-private: private addresses and any port allowed. Never expose this server.");
+
+    let cdp_on = env("ENABLE_CDP")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if cdp_on {
+        let script = env("CDP_ESCALATOR")
+            .ok_or("ENABLE_CDP=true needs CDP_ESCALATOR=<path to cdp-escalator/dist/src/cli.js>")?;
+        let script = PathBuf::from(script);
+        if !script.is_file() {
+            return Err(format!("CDP_ESCALATOR: {} is not a file", script.display()));
+        }
+        let node = env("CDP_NODE").unwrap_or_else(|| "node".into());
+        eprintln!("CDP escalation on: {node} {}", script.display());
+        cfg.cdp = Some(CdpConfig { node, script });
+    }
+    if !cfg.allow_exact.is_empty() {
+        eprintln!(
+            "WARNING: --dev-allow exempts {:?} from the SSRF guard. Never expose this server.",
+            cfg.allow_exact
+        );
     }
     let addr: SocketAddr = format!("{bind}:{port}")
         .parse()

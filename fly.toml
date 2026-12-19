@@ -1,12 +1,19 @@
-# Fly.io config for the Live Inspector API. Deploy with:
+# Fly.io: one shared-cpu-1x machine with 512 MB for the Live Inspector API.
+# The rate limiter and cache live in memory, so run exactly one machine
+# (Fly starts two by default; --ha=false keeps it to one):
 #   fly launch --no-deploy --copy-config --name <app-name>
 #   fly secrets set INSPECT_SIGN_KEY_PEM="$(cat bot.pem)"   # optional
-#   fly deploy
+#   fly deploy --ha=false
 app = "ktsomani-inspect"
 primary_region = "sin"
 
 [build]
   dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  ENABLE_CDP = "false"
+  ALLOWED_ORIGINS = "https://ktsomani.github.io,http://localhost:3100,http://localhost:3000"
 
 [http_service]
   internal_port = 8080
@@ -17,8 +24,8 @@ primary_region = "sin"
 
   [http_service.concurrency]
     type = "requests"
-    soft_limit = 8
-    hard_limit = 16
+    soft_limit = 16
+    hard_limit = 32
 
   [[http_service.checks]]
     method = "GET"
@@ -29,4 +36,4 @@ primary_region = "sin"
 
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "256mb"
+  memory = "512mb"

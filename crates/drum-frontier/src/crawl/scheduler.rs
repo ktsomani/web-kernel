@@ -112,9 +112,13 @@ pub fn url_priority(url: &str, depth: u32) -> i64 {
 /// Whether `url` looks like a crawl trap: a trap query key (`page=`,
 /// `sort=`, `sessionid=`, ...), a `/page/N` path, or a date archive path.
 pub fn looks_like_trap(url: &str) -> bool {
-    let Ok(u) = url::Url::parse(url) else {
-        return false;
-    };
+    trap_reason(url).is_some()
+}
+
+/// Why `url` looks like a crawl trap, if it does (same rules as
+/// [`looks_like_trap`] and the scheduler's priority penalty).
+pub fn trap_reason(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
     let segs: Vec<&str> = u
         .path_segments()
         .map_or(Vec::new(), |s| s.filter(|x| !x.is_empty()).collect());
@@ -122,21 +126,32 @@ pub fn looks_like_trap(url: &str) -> bool {
         .query_pairs()
         .map(|(k, _)| k.to_ascii_lowercase())
         .collect();
-    is_trap(&segs, &keys)
+    trap_why(&segs, &keys)
 }
 
 fn is_trap(segs: &[&str], keys: &[String]) -> bool {
-    let trap_query = keys.iter().any(|k| TRAP_QUERY_KEYS.contains(&k.as_str()));
-    let trap_page_path = segs
+    trap_why(segs, keys).is_some()
+}
+
+fn trap_why(segs: &[&str], keys: &[String]) -> Option<String> {
+    if let Some(k) = keys.iter().find(|k| TRAP_QUERY_KEYS.contains(&k.as_str())) {
+        return Some(format!("trap query parameter `{k}=`"));
+    }
+    if segs
         .windows(2)
-        .any(|w| w[0].eq_ignore_ascii_case("page") && w[1].bytes().all(|b| b.is_ascii_digit()));
+        .any(|w| w[0].eq_ignore_ascii_case("page") && w[1].bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some("pagination path `/page/N`".to_owned());
+    }
     let is_year = |s: &str| {
         s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) && s.starts_with(['1', '2'])
     };
     let is_2digits =
         |s: &str| s.len() <= 2 && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let trap_date = segs.windows(2).any(|w| is_year(w[0]) && is_2digits(w[1]));
-    trap_query || trap_page_path || trap_date
+    if segs.windows(2).any(|w| is_year(w[0]) && is_2digits(w[1])) {
+        return Some("date archive path `/YYYY/MM`".to_owned());
+    }
+    None
 }
 
 /// A queued URL: higher score first, then arrival order.
@@ -1007,6 +1022,20 @@ mod trap_tests {
     use super::*;
 
     #[test]
+    fn trap_reasons_name_the_rule() {
+        assert_eq!(
+            trap_reason("https://a.com/l?Sort=asc").unwrap(),
+            "trap query parameter `sort=`"
+        );
+        assert!(trap_reason("https://a.com/blog/page/3")
+            .unwrap()
+            .contains("/page/N"));
+        assert!(trap_reason("https://a.com/2026/12/x")
+            .unwrap()
+            .contains("date archive"));
+    }
+
+    #[test]
     fn looks_like_trap_matches_url_priority() {
         for (url, trap) in [
             ("https://a.com/list?page=7", true),
@@ -1018,6 +1047,7 @@ mod trap_tests {
             ("not a url", false),
         ] {
             assert_eq!(looks_like_trap(url), trap, "{url}");
+            assert_eq!(trap_reason(url).is_some(), trap, "{url}");
             if trap {
                 assert!(url_priority(url, 1) <= url_priority("https://a.com/x", 1) - 200);
             }
