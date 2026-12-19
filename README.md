@@ -171,6 +171,29 @@ The server fetches URLs that strangers choose, so it is locked down:
 - **Limits.** 2 MiB body cap (the read aborts), 8 s per inspection, 3 at once, a per-target-host cooldown, and 5 uncached inspections per client per 10 minutes (`429` + `Retry-After`; `Fly-Client-IP` is trusted only on Fly). Finished inspections are cached for 5 minutes (256 entries, LRU) and replayed without contacting the site.
 - **Config** via `PORT`, `ALLOWED_ORIGINS` (CORS allowlist), `ENABLE_CDP`, `CDP_ESCALATOR` and `INSPECT_SIGN_KEY_PEM`. `Dockerfile` and `fly.toml` run it on one 512 MB machine with CDP off.
 
+## Census: one polite pass over a Tranco list
+
+`drum-frontier census` (feature `census`) surveys 100K–250K domains from one laptop in bounded memory, and `census-report` turns the results into `report.md` and `summary.json`.
+
+```sh
+cargo run --release -p drum-frontier --features census -- census \
+  --input tranco.csv --limit 100000 --out census-out \
+  --concurrency 200 --ip-max-inflight 4 --ip-delay-ms 75 --probe-llms-txt true \
+  --sign-key bot.pem --signature-agent https://me.example/.well-known/http-message-signatures-directory
+cargo run --release -p drum-frontier --features census -- census-report --input census-out/results.jsonl
+```
+
+Per domain, strictly in sequence: `robots.txt` (https, then http on a TLS/connect failure), optionally `HEAD /llms.txt`, then `GET /` only if robots.txt allows it, signed with the existing RFC 9421 / Web Bot Auth signer. The HTML is reduced to one JSON line and dropped.
+
+- **Two-level politeness, BUbiNG-style.** Each host gets 2–3 sequential requests. Each resolved IP has its own semaphore (`--ip-max-inflight`), a minimum gap between dispatches (`--ip-delay-ms`), and exponential backoff after a `429`/`503` (1 s, 2 s, 4 s, capped at 10 s). That way 3,000 parked domains on one shared-hosting IP get a trickle, not a burst. A global semaphore (200) keeps sockets well under a home router's NAT table.
+- **DNS once.** A bounded cache (50K entries) keeps positive and negative answers, so a dead name is never asked twice. At most 64 system lookups run at once, each gets 5 s and one retry, and only NXDOMAIN is cached long: on a first 1K run, 200 simultaneous getaddrinfo calls on Windows turned youtube.com and netflix.com into 72 false DNS timeouts. It is also reqwest's resolver, so redirect hops reuse it and every address passes the same SSRF guard as the Live Inspector.
+- **Hard limits.** 3 s connect/TLS, 6 s per request, 3 redirects, 256 KiB robots.txt, and 512 KiB homepage bodies (the stream is dropped at the cap).
+- **Measured per site.** Plain RFC 9309 verdicts at `/` for `*`, GPTBot, ClaudeBot, PerplexityBot, ExaSearchBot, Google-Extended, CCBot, Bytespider, Applebot-Extended and Amazonbot, and whether each bot is named. Also: `Content-Signal` (incl. `use=`), Cloudflare's managed block, RSL `License:`, `llms.txt`, and `402` split into `crawler-price` (Pay Per Crawl) and `x402`. The existing classifier separates real content from `200` challenge walls, empty JS shells and SPA shells. A scan looks for instruction-override phrases in comments or hidden elements and stores a 120-character redacted snippet. The CDN is read from headers.
+- **Near-duplicates (Broder 1997).** Text is normalized: digit-bearing tokens are dropped, so dates and ray IDs don't split a template. It is cut into 5-word shingles and sketched as 16 × u32 MinHash (64 bytes per page). The report bands sketches 8 × 2 for LSH, verifies candidates at Jaccard ≥ 0.75 and merges them with union-find. Within a bucket, each page is compared with the first page and with the previous one, so 10,000 identical parked pages cost 20,000 comparisons, not 50 million.
+- **Crash-safe resume.** On start, an existing `results.jsonl` is scanned into a set of 8-byte hashes, a torn last line is truncated, and finished domains are skipped. `telemetry.jsonl` (every 5 s) records completed domains, rate, active tasks, current and peak RSS, unique IPs, IP backoff events and error rate. The report sums wall time across resumed runs.
+
+An end-to-end test runs the census against nine local fixture sites. It checks robots gating (a `Disallow: /` site never gets `GET /`), signing, `402`/`429`/challenge/injection detection, resume and the report.
+
 ## Key engineering decisions and bugs caught
 
 - **Crash-safe DRUM without a database.** Each bucket is merged sequentially: sorted batch + sorted `bucket_XX.bin` → `.tmp`, `sync_all()`, atomic rename, and only then are new URLs reported. Buffers are charged against a hard RAM ceiling and allocated once per bucket. An earlier version grew them by doubling and measured 110 MiB of process RSS under a 64 MiB ceiling, because the allocator kept every outgrown block.
@@ -184,7 +207,7 @@ The server fetches URLs that strangers choose, so it is locked down:
 ## Reproduce
 
 ```sh
-# Rust: 195 tests with all features; 76 in the default 3-dependency build
+# Rust: 222 tests with all features; 82 in the default 3-dependency build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
@@ -208,7 +231,8 @@ Needs Rust, Node ≥ 22, npm and `openssl` (for the throwaway signing key, creat
 ## Layout
 
 ```
-crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, classify), inspect (SSE API), CLI
+crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, classify), inspect (SSE API),
+                        census/ (signals, report), politeness, shingle, net_guard, CLI
 cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOCKED through
 scripts/                run_hybrid_bench.sh, fixture-server.mjs
 ARCHITECTURE.md         single-node limits and the path to 100M+ pages/day

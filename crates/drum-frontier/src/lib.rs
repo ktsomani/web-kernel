@@ -6,12 +6,22 @@
 //!   RAM-bounded check+update.
 //! - [`crawl`] (feature `crawl`): async, polite crawl pipeline built on both.
 //! - [`inspect`] (feature `serve`): the Live Inspector HTTP API (SSE).
+//! - [`census`] (feature `census`): one polite pass over a Tranco list,
+//!   with [`politeness`] (DNS cache, per-IP limiter) and [`shingle`]
+//!   (MinHash near-duplicate sketches).
+//! - [`net_guard`]: the SSRF address check shared by `serve` and `census`.
 
+#[cfg(feature = "census")]
+pub mod census;
 #[cfg(feature = "crawl")]
 pub mod crawl;
 pub mod drum;
 #[cfg(feature = "serve")]
 pub mod inspect;
+pub mod net_guard;
+#[cfg(feature = "census")]
+pub mod politeness;
+pub mod shingle;
 pub mod url_norm;
 
 pub use drum::{Drum, DrumConfig, DrumStats};

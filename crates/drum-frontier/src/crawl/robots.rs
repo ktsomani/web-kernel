@@ -101,11 +101,30 @@ impl RobotsRules {
     /// Parse `body` for the crawler whose product token is `token`
     /// (e.g. `drum-frontier`).
     pub fn parse(body: &str, token: &str) -> RobotsRules {
+        RobotsRules::parse_with(body, token, SEARCH_ENGINE_AGENTS)
+    }
+
+    /// Plain RFC 9309: the group for `token` if the file has one, else `*`,
+    /// with no search-engine fallback. This is what another bot (GPTBot,
+    /// CCBot, ...) would apply, so `census` uses it to measure blocks.
+    /// An empty `token` reads the `*` group alone.
+    pub fn parse_strict(body: &str, token: &str) -> RobotsRules {
+        RobotsRules::parse_with(body, token, &[])
+    }
+
+    /// Whether the file has a group naming our token itself (as opposed to
+    /// rules inherited from `*` or a fallback group).
+    pub fn has_own_group(&self, token: &str) -> bool {
+        let token = token.to_ascii_lowercase();
+        !token.is_empty() && self.group_names.len() == 1 && self.group_names[0] == token
+    }
+
+    fn parse_with(body: &str, token: &str, fallback_agents: &[&str]) -> RobotsRules {
         let body = truncate_at_char(body, MAX_ROBOTS_BYTES);
         let token = token.to_ascii_lowercase();
 
         // Slot 0: us; slot 1: `*`; then one slot per search engine.
-        let slots = 2 + SEARCH_ENGINE_AGENTS.len();
+        let slots = 2 + fallback_agents.len();
         let mut groups: Vec<Group> = (0..slots).map(|_| Group::default()).collect();
         let mut matched = vec![false; slots];
 
@@ -134,7 +153,7 @@ impl RobotsRules {
                     } else if !token.is_empty() && agent_matches(&agent, &token) {
                         Some(0)
                     } else {
-                        SEARCH_ENGINE_AGENTS
+                        fallback_agents
                             .iter()
                             .position(|se| agent_matches(&agent, se))
                             .map(|i| 2 + i)
@@ -161,7 +180,7 @@ impl RobotsRules {
         let slot_name = |s: usize| match s {
             0 => token.clone(),
             1 => "*".to_owned(),
-            n => SEARCH_ENGINE_AGENTS[n - 2].to_owned(),
+            n => fallback_agents[n - 2].to_owned(),
         };
         let chosen: Vec<(String, Group)> = if matched[0] {
             vec![(slot_name(0), groups.swap_remove(0))]

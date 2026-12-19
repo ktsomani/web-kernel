@@ -19,6 +19,8 @@ use drum_frontier::url_norm::normalize;
 
 #[cfg(feature = "bench-cc")]
 mod bench_cc;
+#[cfg(feature = "census")]
+mod census_cli;
 #[cfg(feature = "crawl")]
 mod crawl_cli;
 #[cfg(feature = "serve")]
@@ -38,6 +40,11 @@ commands:
                 (build with `--features serve`)
   bench-cc      DRUM vs SQLite on a Common Crawl CDX .gz file
                 (build with `--features bench-cc`)
+  census        polite one-pass survey of a Tranco list: robots.txt AI
+                directives, blocks, 402s, soft blocks, near-duplicates
+                (build with `--features census`)
+  census-report summarize a census's results.jsonl into report.md
+                (build with `--features census`)
 
 Run `drum-frontier <command> --help` for a command's options.
 ";
@@ -79,6 +86,18 @@ fn main() -> ExitCode {
         Some("crawl") => crawl_cli::main(&args[1..]),
         #[cfg(feature = "serve")]
         Some("serve") => serve_cli::main(&args[1..]),
+        #[cfg(feature = "census")]
+        Some("census") => census_cli::main(&args[1..]),
+        #[cfg(feature = "census")]
+        Some("census-report") => census_cli::report_main(&args[1..]),
+        #[cfg(not(feature = "census"))]
+        Some("census" | "census-report") => {
+            eprintln!(
+                "error: census is not built in; rebuild with\n  \
+                 cargo run --release --features census -- census --input tranco.csv"
+            );
+            ExitCode::from(2)
+        }
         #[cfg(not(feature = "serve"))]
         Some("serve") => {
             eprintln!(

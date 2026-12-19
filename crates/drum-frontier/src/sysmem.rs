@@ -5,6 +5,12 @@
 /// Peak resident set size of this process, in bytes.
 #[cfg(windows)]
 pub fn peak_rss_bytes() -> Option<u64> {
+    win_counters().map(|(_, peak)| peak)
+}
+
+/// (working set, peak working set) in bytes.
+#[cfg(windows)]
+fn win_counters() -> Option<(u64, u64)> {
     use std::ffi::c_void;
 
     // PROCESS_MEMORY_COUNTERS from psapi.h.
@@ -47,7 +53,7 @@ pub fn peak_rss_bytes() -> Option<u64> {
     // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
     // closing; `c` is a correctly sized, writable PROCESS_MEMORY_COUNTERS.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (ok != 0).then_some(c.peak_working_set_size as u64)
+    (ok != 0).then_some((c.working_set_size as u64, c.peak_working_set_size as u64))
 }
 
 /// Peak resident set size of this process, in bytes (`VmHWM`).
@@ -89,6 +95,29 @@ pub fn peak_rss_bytes() -> Option<u64> {
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn peak_rss_bytes() -> Option<u64> {
     None
+}
+
+/// Current resident set size: the working set on Windows, `VmRSS` on
+/// Linux. macOS has no dependency-free call for it, so the peak stands in.
+#[cfg(windows)]
+#[allow(dead_code)] // only `census` reads it
+pub fn current_rss_bytes() -> Option<u64> {
+    win_counters().map(|(current, _)| current)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn current_rss_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+#[allow(dead_code)]
+pub fn current_rss_bytes() -> Option<u64> {
+    peak_rss_bytes()
 }
 
 #[cfg(test)]

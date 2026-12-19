@@ -12,6 +12,9 @@ bench-cc = ["dep:flate2", "dep:rusqlite"]
 # `crawl` module and `drum-frontier crawl`: async, polite fetching with
 # robots.txt, per-domain budgets, conditional GETs and RFC 9421 signing.
 crawl = ["dep:tokio", "dep:reqwest", "dep:ed25519-dalek", "dep:sha2", "dep:base64"]
+# `drum-frontier census` / `census-report`: one polite pass over a Tranco
+# list (robots.txt AI directives, blocks, 402s, near-duplicate clusters).
+census = ["crawl", "dep:serde_json"]
 # `drum-frontier serve`: the Live Inspector HTTP API (SSE), with SSRF guard
 # and rate limits. Includes `crawl`.
 serve = ["crawl", "tokio/process", "tokio/fs", "dep:axum", "dep:tokio-stream", "dep:serde_json", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-rustls", "dep:rustls-platform-verifier"]

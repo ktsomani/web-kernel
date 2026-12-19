@@ -13,6 +13,7 @@ dist/
 *.robots
 drum.meta
 crawl-out/
+census-out/
 bench-out/
 
 # Keys: never commit signing material
