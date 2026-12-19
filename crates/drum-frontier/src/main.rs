@@ -21,6 +21,8 @@ use drum_frontier::url_norm::normalize;
 mod bench_cc;
 #[cfg(feature = "crawl")]
 mod crawl_cli;
+#[cfg(feature = "serve")]
+mod serve_cli;
 mod sysmem;
 
 use sysmem::peak_rss_bytes;
@@ -32,6 +34,8 @@ commands:
   bench-synth   DRUM on synthetic URLs with a known duplicate share
   crawl         polite async crawl from seed URLs
                 (build with `--features crawl`)
+  serve         Live Inspector API: stream one URL's crawl stages as SSE
+                (build with `--features serve`)
   bench-cc      DRUM vs SQLite on a Common Crawl CDX .gz file
                 (build with `--features bench-cc`)
 
@@ -73,6 +77,16 @@ fn main() -> ExitCode {
         Some(bench_cc::WORKER_COMMAND) => bench_cc::worker_main(&args[1..]),
         #[cfg(feature = "crawl")]
         Some("crawl") => crawl_cli::main(&args[1..]),
+        #[cfg(feature = "serve")]
+        Some("serve") => serve_cli::main(&args[1..]),
+        #[cfg(not(feature = "serve"))]
+        Some("serve") => {
+            eprintln!(
+                "error: serve is not built in; rebuild with\n  \
+                 cargo run --release --features serve -- serve"
+            );
+            ExitCode::from(2)
+        }
         #[cfg(not(feature = "crawl"))]
         Some("crawl") => {
             eprintln!(

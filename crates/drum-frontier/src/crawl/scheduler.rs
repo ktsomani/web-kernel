@@ -103,7 +103,29 @@ pub fn url_priority(url: &str, depth: u32) -> i64 {
         .map(|(k, _)| k.to_ascii_lowercase())
         .collect();
     score -= 30 * keys.len().min(3) as i64;
+    if is_trap(&segs, &keys) {
+        score -= 200;
+    }
+    score
+}
 
+/// Whether `url` looks like a crawl trap: a trap query key (`page=`,
+/// `sort=`, `sessionid=`, ...), a `/page/N` path, or a date archive path.
+pub fn looks_like_trap(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    let segs: Vec<&str> = u
+        .path_segments()
+        .map_or(Vec::new(), |s| s.filter(|x| !x.is_empty()).collect());
+    let keys: Vec<String> = u
+        .query_pairs()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    is_trap(&segs, &keys)
+}
+
+fn is_trap(segs: &[&str], keys: &[String]) -> bool {
     let trap_query = keys.iter().any(|k| TRAP_QUERY_KEYS.contains(&k.as_str()));
     let trap_page_path = segs
         .windows(2)
@@ -114,10 +136,7 @@ pub fn url_priority(url: &str, depth: u32) -> i64 {
     let is_2digits =
         |s: &str| s.len() <= 2 && !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let trap_date = segs.windows(2).any(|w| is_year(w[0]) && is_2digits(w[1]));
-    if trap_query || trap_page_path || trap_date {
-        score -= 200;
-    }
-    score
+    trap_query || trap_page_path || trap_date
 }
 
 /// A queued URL: higher score first, then arrival order.
@@ -980,5 +999,28 @@ mod tests {
         s.push(at("a.com", "/list?page=2", 1), t0);
         assert_eq!(s.push(at("a.com", "/", 0), t0), Admit::Dropped);
         assert_eq!(ready(s.poll(t0)).url, "https://a.com/list?page=2");
+    }
+}
+
+#[cfg(test)]
+mod trap_tests {
+    use super::*;
+
+    #[test]
+    fn looks_like_trap_matches_url_priority() {
+        for (url, trap) in [
+            ("https://a.com/list?page=7", true),
+            ("https://a.com/blog/page/12", true),
+            ("https://a.com/2026/12/18/post", true),
+            ("https://a.com/x?sessionid=1", true),
+            ("https://a.com/about", false),
+            ("https://a.com/2026-plan", false),
+            ("not a url", false),
+        ] {
+            assert_eq!(looks_like_trap(url), trap, "{url}");
+            if trap {
+                assert!(url_priority(url, 1) <= url_priority("https://a.com/x", 1) - 200);
+            }
+        }
     }
 }

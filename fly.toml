@@ -1,0 +1,32 @@
+# Fly.io config for the Live Inspector API. Deploy with:
+#   fly launch --no-deploy --copy-config --name <app-name>
+#   fly secrets set INSPECT_SIGN_KEY_PEM="$(cat bot.pem)"   # optional
+#   fly deploy
+app = "ktsomani-inspect"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 8
+    hard_limit = 16
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/api/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

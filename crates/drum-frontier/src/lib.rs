@@ -5,10 +5,13 @@
 //! - [`drum`]: IRLbot-style disk-backed URL-seen set with batched,
 //!   RAM-bounded check+update.
 //! - [`crawl`] (feature `crawl`): async, polite crawl pipeline built on both.
+//! - [`inspect`] (feature `serve`): the Live Inspector HTTP API (SSE).
 
 #[cfg(feature = "crawl")]
 pub mod crawl;
 pub mod drum;
+#[cfg(feature = "serve")]
+pub mod inspect;
 pub mod url_norm;
 
 pub use drum::{Drum, DrumConfig, DrumStats};

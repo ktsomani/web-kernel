@@ -60,9 +60,21 @@ pub struct RobotsRules {
     /// Rule sets that must *all* allow a URL (one set when the site has a
     /// group for us).
     groups: Vec<Vec<Rule>>,
+    /// The user-agent each entry of `groups` was written for.
+    group_names: Vec<String>,
     disallow_all: bool,
     /// `crawl-delay` in seconds: the largest among the applicable groups.
     pub crawl_delay: Option<f64>,
+}
+
+/// Why a URL is or is not allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RobotsDecision {
+    pub allowed: bool,
+    /// The deciding line, e.g. `Disallow: /search`, if a rule matched.
+    pub rule: Option<String>,
+    /// The user-agent group that rule came from (`*`, `googlebot`, ...).
+    pub group: Option<String>,
 }
 
 impl RobotsRules {
@@ -70,6 +82,7 @@ impl RobotsRules {
     pub fn allow_all() -> RobotsRules {
         RobotsRules {
             groups: Vec::new(),
+            group_names: Vec::new(),
             disallow_all: false,
             crawl_delay: None,
         }
@@ -79,6 +92,7 @@ impl RobotsRules {
     pub fn disallow_all() -> RobotsRules {
         RobotsRules {
             groups: Vec::new(),
+            group_names: Vec::new(),
             disallow_all: true,
             crawl_delay: None,
         }
@@ -144,24 +158,31 @@ impl RobotsRules {
 
         // Our own group wins outright; otherwise every one of `*` and the
         // search-engine groups that exist must allow a URL.
-        let chosen: Vec<Group> = if matched[0] {
-            vec![groups.swap_remove(0)]
+        let slot_name = |s: usize| match s {
+            0 => token.clone(),
+            1 => "*".to_owned(),
+            n => SEARCH_ENGINE_AGENTS[n - 2].to_owned(),
+        };
+        let chosen: Vec<(String, Group)> = if matched[0] {
+            vec![(slot_name(0), groups.swap_remove(0))]
         } else {
             groups
                 .into_iter()
                 .enumerate()
                 .filter(|(s, _)| *s >= 1 && matched[*s])
-                .map(|(_, g)| g)
+                .map(|(s, g)| (slot_name(s), g))
                 .collect()
         };
         let crawl_delay = chosen
             .iter()
-            .filter_map(|g| g.crawl_delay)
+            .filter_map(|(_, g)| g.crawl_delay)
             .fold(None, |acc: Option<f64>, d| {
                 Some(acc.map_or(d, |a| a.max(d)))
             });
+        let (group_names, groups) = chosen.into_iter().map(|(n, g)| (n, g.rules)).unzip();
         RobotsRules {
-            groups: chosen.into_iter().map(|g| g.rules).collect(),
+            groups,
+            group_names,
             disallow_all: false,
             crawl_delay,
         }
@@ -169,18 +190,50 @@ impl RobotsRules {
 
     /// Whether `url` may be fetched.
     pub fn allowed(&self, url: &Url) -> bool {
+        self.decide(url).allowed
+    }
+
+    /// Whether `url` may be fetched, and the rule that decided it.
+    pub fn decide(&self, url: &Url) -> RobotsDecision {
         let path = url.path();
         if path == "/robots.txt" {
-            return true;
+            return RobotsDecision {
+                allowed: true,
+                rule: None,
+                group: None,
+            };
         }
         if self.disallow_all {
-            return false;
+            return RobotsDecision {
+                allowed: false,
+                rule: Some("robots.txt unreachable: assume complete disallow".into()),
+                group: None,
+            };
         }
         let target = match url.query() {
             Some(q) => format!("{path}?{q}"),
             None => path.to_owned(),
         };
-        self.groups.iter().all(|rules| group_allows(rules, &target))
+        let mut deciding: Option<(String, &Rule)> = None;
+        for (rules, name) in self.groups.iter().zip(&self.group_names) {
+            if let Some(rule) = best_rule(rules, &target) {
+                if !rule.allow {
+                    return RobotsDecision {
+                        allowed: false,
+                        rule: Some(format!("Disallow: {}", rule.pattern)),
+                        group: Some(name.clone()),
+                    };
+                }
+                deciding.get_or_insert((name.clone(), rule));
+            }
+        }
+        RobotsDecision {
+            allowed: true,
+            rule: deciding
+                .as_ref()
+                .map(|(_, r)| format!("Allow: {}", r.pattern)),
+            group: deciding.map(|(n, _)| n),
+        }
     }
 
     pub fn is_disallow_all(&self) -> bool {
@@ -190,21 +243,23 @@ impl RobotsRules {
 
 /// RFC 9309 matching within one group: the longest matching pattern
 /// decides, `allow` wins a tie, and no match means allowed.
-fn group_allows(rules: &[Rule], target: &str) -> bool {
-    let mut best: Option<(usize, bool)> = None;
+fn best_rule<'a>(rules: &'a [Rule], target: &str) -> Option<&'a Rule> {
+    let mut best: Option<&Rule> = None;
     for rule in rules {
         if pattern_matches(&rule.pattern, target) {
-            let len = rule.pattern.len();
             let better = match best {
                 None => true,
-                Some((l, allow)) => len > l || (len == l && rule.allow && !allow),
+                Some(b) => {
+                    rule.pattern.len() > b.pattern.len()
+                        || (rule.pattern.len() == b.pattern.len() && rule.allow && !b.allow)
+                }
             };
             if better {
-                best = Some((len, rule.allow));
+                best = Some(rule);
             }
         }
     }
-    best.is_none_or(|(_, allow)| allow)
+    best
 }
 
 #[derive(Default)]
@@ -650,5 +705,62 @@ Disallow: /tmp
         let r = cache.get(&b, |_| async { RobotsFetch::Unreachable }).await;
         assert!(r.is_disallow_all() && !r.allowed(&b));
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod decide_tests {
+    use super::*;
+
+    fn d(body: &str, path: &str) -> RobotsDecision {
+        RobotsRules::parse(body, "drum-frontier")
+            .decide(&Url::parse(&format!("https://ex.com{path}")).unwrap())
+    }
+
+    #[test]
+    fn reports_the_deciding_rule_and_group() {
+        let body = "User-agent: *\nDisallow: /search\nAllow: /search/about\n\nUser-agent: Googlebot\nDisallow: /beta\n";
+        assert_eq!(
+            d(body, "/search?q=x"),
+            RobotsDecision {
+                allowed: false,
+                rule: Some("Disallow: /search".into()),
+                group: Some("*".into())
+            }
+        );
+        assert_eq!(
+            d(body, "/beta/1"),
+            RobotsDecision {
+                allowed: false,
+                rule: Some("Disallow: /beta".into()),
+                group: Some("googlebot".into())
+            }
+        );
+        let ok = d(body, "/search/about");
+        assert!(ok.allowed);
+        assert_eq!(ok.rule.as_deref(), Some("Allow: /search/about"));
+        assert_eq!(
+            d(body, "/home"),
+            RobotsDecision {
+                allowed: true,
+                rule: None,
+                group: None
+            }
+        );
+    }
+
+    #[test]
+    fn decide_agrees_with_allowed_and_explains_disallow_all() {
+        let r = RobotsRules::disallow_all();
+        let u = Url::parse("https://ex.com/x").unwrap();
+        assert!(!r.decide(&u).allowed && !r.allowed(&u));
+        assert!(r.decide(&u).rule.unwrap().contains("unreachable"));
+        let ours = RobotsRules::parse("User-agent: drum-frontier\nDisallow: /p\n", "drum-frontier");
+        assert_eq!(
+            ours.decide(&Url::parse("https://ex.com/p").unwrap())
+                .group
+                .as_deref(),
+            Some("drum-frontier")
+        );
     }
 }

@@ -145,6 +145,34 @@ What each run spent its page slots on, from `pages.jsonl`:
 - archive.org rendered 822 KB and yielded 0 characters: its content lives in shadow DOM, which `innerText` does not enter. Extraction now walks open shadow roots and slots when the normal pass finds little text: archive.org now gives 164 characters, still under the 250-character threshold.
 - Many STILL_EMPTY pages are genuinely sparse first screens: Google's homepage, a Kahoot PIN prompt, SSO logins, logged-out app shells. Two pages went from RENDERED to STILL_EMPTY between the two renders (auth0 marketplace, naver). The fixes only add text, so that change came from the live sites.
 
+## Live Inspector API
+
+`drum-frontier serve` (feature `serve`) runs one URL through the crawler's own code and streams each stage back as Server-Sent Events. My [site](https://ktsomani.github.io) has a front end for it.
+
+```sh
+cargo run --release -p drum-frontier --features serve -- serve --port 8080
+curl -N 'http://localhost:8080/api/inspect?url=https://www.google.com/search?q=crawler'
+```
+
+| Event | What runs |
+|---|---|
+| `validation` | `url_norm`, DNS, SSRF guard, per-host cooldown; reports the dedup key and its DRUM bucket |
+| `robots` | robots.txt fetch and the RFC 9309 decision, with the matching `Disallow`/`Allow` rule and group |
+| `signature` | RFC 9421 / Web Bot Auth headers for the page request, verified against the public key |
+| `fetch` | one GET: status, TTFB, content type, bytes (redirects reported, never followed) |
+| `frontier` | links resolved and deduplicated by `url_norm` key, trap URLs dropped by the scheduler's rules |
+| `extract` | the escalation classifier: class, title, clean text (withheld for `noindex`) |
+| `done` | `ok`, `polite_stop` (0 page requests), `ssrf_blocked`, `cooldown`, `redirect`, `not_html`, … |
+
+The server fetches URLs that strangers choose, so it is locked down:
+- Only `http`/`https` on ports 80 and 443.
+- Every resolved address is checked: loopback, RFC 1918, link-local (cloud metadata), CGNAT, ULA, NAT64 of those, and more.
+- The connection is pinned to the checked address, so DNS rebinding can't swap it.
+- Per-IP limit (`429` + `Retry-After`), a global concurrency cap (`503`), a cooldown per target host, a body cap and a 20 s timeout.
+- CORS only for the listed origins.
+
+`Dockerfile` and `fly.toml` deploy it; the signing key comes from the `INSPECT_SIGN_KEY_PEM` secret, never the image.
+
 ## Key engineering decisions and bugs caught
 
 - **Crash-safe DRUM without a database.** Each bucket is merged sequentially: sorted batch + sorted `bucket_XX.bin` → `.tmp`, `sync_all()`, atomic rename, and only then are new URLs reported. Buffers are charged against a hard RAM ceiling and allocated once per bucket. An earlier version grew them by doubling and measured 110 MiB of process RSS under a 64 MiB ceiling, because the allocator kept every outgrown block.
@@ -158,7 +186,7 @@ What each run spent its page slots on, from `pages.jsonl`:
 ## Reproduce
 
 ```sh
-# Rust: 172 tests with all features; 76 in the default 3-dependency build
+# Rust: 185 tests with all features; 76 in the default 3-dependency build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
@@ -182,10 +210,11 @@ Needs Rust, Node ≥ 22, npm and `openssl` (for the throwaway signing key, creat
 ## Layout
 
 ```
-crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, classify), CLI
+crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, classify), inspect (SSE API), CLI
 cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOCKED through
 scripts/                run_hybrid_bench.sh, fixture-server.mjs
 ARCHITECTURE.md         single-node limits and the path to 100M+ pages/day
+Dockerfile, fly.toml    container and Fly.io config for the inspect API
 ```
 
 ## License
