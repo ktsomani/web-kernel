@@ -24,10 +24,11 @@ options:
   --concurrency N          domains in flight at once        (default 200)
   --ip-max-inflight N      requests in flight per IP         (default 4)
   --ip-delay-ms MS         minimum gap per IP, ms            (default 75)
-  --dns-mode MODE          system | doh | udp                (default system)
-                           doh: 1.1.1.1 and 8.8.8.8 over HTTPS; udp: plain
-                           DNS to 1.1.1.1, 8.8.8.8 and 9.9.9.9. Use one when
-                           your ISP's resolver rate-limits or blocks names
+  --dns-mode MODE          doh | dot | udp | system          (default doh)
+                           doh, dot: 1.1.1.1 and 9.9.9.9 over HTTPS or TLS;
+                           udp: plain DNS to 1.1.1.1, 8.8.8.8 and 9.9.9.9;
+                           system: the OS resolver, also used if the public
+                           ones cannot be reached
   --probe-llms-txt BOOL    GET and validate /llms.txt too    (default false)
   --user-agent UA          (default web-kernel/<version> (+repo URL))
   --sign-key FILE.pem      Ed25519 key: sign requests (RFC 9421)

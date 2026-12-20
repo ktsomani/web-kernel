@@ -87,7 +87,7 @@ My first fix had its own bug: the second check used missing names to test whethe
 
 ## How it behaved
 
-Each site got one request at a time: robots.txt, `llms.txt`, homepage. Each IP address got at most four at once, at least 75 ms apart, backing off after a 429 or 503 (909 times in this run). A redirect to a different server falls outside that per-address limit. The crawler identified itself, obeyed robots.txt and made no attempt to get past a bot wall. Requests were not cryptographically signed.
+Each site got one request at a time: robots.txt, `llms.txt`, homepage. Each IP address got at most four at once, at least 75 ms apart, backing off after a 429 or 503 (909 times in this run). In this version, a redirect to a different server fell outside that per-address limit. The crawler identified itself, obeyed robots.txt and made no attempt to get past a bot wall. Requests were not cryptographically signed.
 
 ## Run it yourself
 

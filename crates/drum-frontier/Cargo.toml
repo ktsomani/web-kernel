@@ -6,15 +6,19 @@ license.workspace = true
 description = "Crawl frontier primitives: URL canonicalization, politeness keys, and dedup hashing."
 
 [features]
+default = ["mimalloc"]
+# mimalloc as the binary's global allocator. Build with
+# `--no-default-features` to compare against the system allocator.
+mimalloc = ["dep:mimalloc"]
 # `drum-frontier bench-cc`: DRUM vs SQLite on Common Crawl CDX files. Off by
 # default so the library itself never pulls in a database or gzip crate.
 bench-cc = ["dep:flate2", "dep:rusqlite"]
 # `crawl` module and `drum-frontier crawl`: async, polite fetching with
 # robots.txt, per-domain budgets, conditional GETs and RFC 9421 signing.
-crawl = ["dep:tokio", "dep:reqwest", "dep:ed25519-dalek", "dep:sha2", "dep:base64"]
+crawl = ["dep:tokio", "dep:reqwest", "dep:ed25519-dalek", "dep:sha2", "dep:base64", "dep:lol_html", "dep:aho-corasick"]
 # `drum-frontier census` / `census-report`: one polite pass over a Tranco
 # list (robots.txt AI directives, blocks, 402s, near-duplicate clusters).
-census = ["crawl", "dep:serde_json"]
+census = ["crawl", "dep:serde_json", "dep:hickory-resolver"]
 # `drum-frontier serve`: the Live Inspector HTTP API (SSE), with SSRF guard
 # and rate limits. Includes `crawl`.
 serve = ["crawl", "tokio/process", "tokio/fs", "dep:axum", "dep:tokio-stream", "dep:serde_json", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-rustls", "dep:rustls-platform-verifier"]
@@ -23,6 +27,10 @@ serve = ["crawl", "tokio/process", "tokio/fs", "dep:axum", "dep:tokio-stream", "
 url.workspace = true
 psl.workspace = true
 xxhash-rust.workspace = true
+mimalloc = { workspace = true, optional = true }
+lol_html = { workspace = true, optional = true }
+aho-corasick = { workspace = true, optional = true }
+hickory-resolver = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

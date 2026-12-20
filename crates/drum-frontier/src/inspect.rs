@@ -56,10 +56,11 @@ use url::{Host, Url};
 pub use cdp::CdpConfig;
 use fetch::{FetchError, Fetched, OverCap};
 
-use crate::crawl::classify::{classify_as, extract, header_directives, meta_directives, PageClass};
+use crate::crawl::classify::{classify_page, header_directives, meta_directives, PageClass};
 use crate::crawl::robots::{RobotsRules, MAX_ROBOTS_BYTES};
 use crate::crawl::scheduler::trap_reason;
 use crate::crawl::signing::{check_web_bot_auth, verify_request, HttpSigner};
+use crate::crawl::stream::Page;
 use crate::url_norm::{normalize, resolve, NormError};
 
 fn norm_code(e: &NormError) -> &'static str {
@@ -979,7 +980,9 @@ async fn run(st: &AppState, raw: &str, em: &mut Emitter) {
     } else {
         String::new()
     };
-    let scanned = extract(&html);
+    let parsed = Page::parse(&html);
+    let verdict = classify_page(resp.status, &resp.headers, &parsed, &token);
+    let scanned = parsed.content;
     let x_robots: Vec<&str> = resp
         .headers
         .iter()
@@ -995,7 +998,7 @@ async fn run(st: &AppState, raw: &str, em: &mut Emitter) {
     let hd = header_directives(&resp.headers, &token);
     let md = meta_directives(&scanned.meta, &token);
     let (noindex, nofollow) = (hd.noindex || md.noindex, hd.nofollow || md.nofollow);
-    let page = classify_as(resp.status, &resp.headers, &html, &token);
+    let page = verdict.into_classified(scanned.clone());
 
     // JS escalation, the crawler's rule: only NEEDS_JS is ever rendered.
     let mut rendered = None;

@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 
 use url::Url;
 
-use crate::crawl::classify::{classify_as, extract, PageClass};
+use crate::crawl::classify::{classify_page, PageClass, X402_MARKER};
+pub use crate::crawl::injection::{InjectionHit, INJECTION_PHRASES};
 use crate::crawl::robots::{encode_pattern, pattern_matches, RobotsRules};
+use crate::crawl::stream::Page;
 
 /// The bots whose robots.txt treatment the census measures. `*` is the
 /// generic group; the rest are AI/data crawlers' product tokens.
@@ -389,13 +391,16 @@ pub fn llms_txt_verdict(
 
 /// Which payment protocol a `402` speaks.
 pub fn classify_402(headers: &[(String, String)], body: &str) -> &'static str {
+    classify_402_page(headers, &Page::parse(body))
+}
+
+pub fn classify_402_page(headers: &[(String, String)], body: &Page) -> &'static str {
     let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     if has("crawler-price") || has("crawler-max-price") {
         // Cloudflare Pay Per Crawl.
         return "crawler-price";
     }
-    let lower = body.to_ascii_lowercase();
-    if has("payment-required") || has("x-payment-required") || lower.contains("\"x402version\"") {
+    if has("payment-required") || has("x-payment-required") || body.has_marker(X402_MARKER) {
         return "x402";
     }
     "other"
@@ -417,16 +422,16 @@ pub struct PageVerdict {
 }
 
 pub fn page_verdict(status: u16, headers: &[(String, String)], html: &str) -> PageVerdict {
-    let c = classify_as(status, headers, html, "web-kernel");
-    let text = if c.class == PageClass::OkHtml {
-        c.text
-    } else {
-        extract(html).text
-    };
+    stream_verdict(status, headers, Page::parse(html))
+}
+
+pub fn stream_verdict(status: u16, headers: &[(String, String)], page: Page) -> PageVerdict {
+    let c = classify_page(status, headers, &page, "web-kernel");
+    let text = page.content.text;
     let mut reasons = c.reasons;
     let class = match c.class {
         PageClass::SoftBlocked => "challenge",
-        _ if html.len() > SHELL_MIN_HTML_BYTES && text.len() < SHELL_MAX_TEXT_BYTES => {
+        _ if page.bytes > SHELL_MIN_HTML_BYTES && text.len() < SHELL_MAX_TEXT_BYTES => {
             reasons.push("large HTML, almost no text");
             "js_shell"
         }
@@ -437,196 +442,17 @@ pub fn page_verdict(status: u16, headers: &[(String, String)], html: &str) -> Pa
     PageVerdict {
         class,
         reasons,
-        title: c.title,
+        title: page.content.title,
         text,
     }
 }
 
 // ---- Hidden prompt injection ----------------------------------------------------
 
-pub const INJECTION_PHRASES: &[&str] = &[
-    "ignore previous instructions",
-    "ignore all previous",
-    "disregard prior instructions",
-    "you are an ai",
-    "system prompt",
-];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InjectionHit {
-    pub phrase: &'static str,
-    /// `comment` or `hidden:<why>`.
-    pub location: String,
-    /// At most 120 characters around the phrase, URLs/emails masked.
-    pub snippet: String,
-}
-
-/// Instruction-override phrases inside HTML comments or hidden elements.
-/// Visible prose is never flagged: an article *about* system prompts is
-/// not an attack on the reader's model.
+/// Instruction-override phrases inside HTML comments or hidden elements of
+/// a page in memory. The census gets the same from [`Page::injection`].
 pub fn scan_injection(html: &str) -> Option<InjectionHit> {
-    let lower = html.to_ascii_lowercase();
-    // Cheap pre-check: most pages contain none of the phrases at all.
-    if !INJECTION_PHRASES.iter().any(|p| contains_loose(&lower, p)) {
-        return None;
-    }
-    // Comments.
-    let mut at = 0;
-    while let Some(start) = lower[at..].find("<!--") {
-        let s = at + start + 4;
-        let e = lower[s..].find("-->").map_or(lower.len(), |j| s + j);
-        if let Some(hit) = match_in(&html[s..e], "comment".into()) {
-            return Some(hit);
-        }
-        at = (e + 3).min(lower.len());
-    }
-    // Hidden elements.
-    let mut at = 0;
-    while let Some(open) = lower[at..].find('<') {
-        let tag_start = at + open;
-        let Some(close) = lower[tag_start..].find('>') else { break };
-        let tag_end = tag_start + close;
-        at = tag_end + 1;
-        let tag = &lower[tag_start + 1..tag_end];
-        let name: String = tag
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        if name.is_empty() || tag.ends_with('/') {
-            continue;
-        }
-        let Some(why) = hidden_reason(tag) else { continue };
-        // Content up to the matching close tag (nesting of the same name
-        // counted), scanning at most 8 KiB.
-        let limit = floor_char(&lower, (at + 8 * 1024).min(lower.len()));
-        let end = matching_close(&lower[at..limit], &name).map_or(limit, |j| at + j);
-        let inner = strip_markup(&html[floor_char(html, at)..floor_char(html, end)]);
-        if let Some(hit) = match_in(&inner, format!("hidden:{why}")) {
-            return Some(hit);
-        }
-    }
-    None
-}
-
-fn floor_char(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn contains_loose(lower: &str, phrase: &str) -> bool {
-    collapse_ws(lower).contains(phrase)
-}
-
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn match_in(text: &str, location: String) -> Option<InjectionHit> {
-    let norm = collapse_ws(text);
-    let lower = norm.to_lowercase();
-    for &phrase in INJECTION_PHRASES {
-        if let Some(pos) = lower.find(phrase) {
-            return Some(InjectionHit {
-                phrase,
-                location,
-                snippet: redact_snippet(&norm, pos, phrase.len()),
-            });
-        }
-    }
-    None
-}
-
-/// Why a start tag hides its content, if it does.
-fn hidden_reason(tag: &str) -> Option<&'static str> {
-    let squeezed: String = tag.chars().filter(|c| !c.is_whitespace()).collect();
-    if squeezed.contains("aria-hidden=\"true\"") || squeezed.contains("aria-hidden='true'") {
-        return Some("aria-hidden");
-    }
-    if squeezed.contains("display:none") {
-        return Some("display:none");
-    }
-    if squeezed.contains("visibility:hidden") {
-        return Some("visibility:hidden");
-    }
-    for (prop, why) in [("opacity:0", "opacity:0"), ("font-size:0", "font-size:0")] {
-        let mut from = 0;
-        while let Some(i) = squeezed[from..].find(prop) {
-            let after = squeezed[from + i + prop.len()..].chars().next();
-            // `opacity:0.5` and `font-size:0.8em` are visible.
-            let zero = match after {
-                Some('.') => squeezed[from + i + prop.len() + 1..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .all(|c| c == '0'),
-                Some(c) => !c.is_ascii_digit(),
-                None => true,
-            };
-            if zero {
-                return Some(why);
-            }
-            from += i + prop.len();
-        }
-    }
-    None
-}
-
-/// Offset of the `</name` that closes the element whose content starts at
-/// offset 0 of `lower`.
-fn matching_close(lower: &str, name: &str) -> Option<usize> {
-    let open = format!("<{name}");
-    let close = format!("</{name}");
-    let mut depth = 1;
-    let mut i = 0;
-    loop {
-        let next_open = lower[i..].find(&open).map(|j| i + j);
-        let next_close = lower[i..].find(&close).map(|j| i + j)?;
-        match next_open {
-            Some(o) if o < next_close => {
-                depth += 1;
-                i = o + open.len();
-            }
-            _ => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(next_close);
-                }
-                i = next_close + close.len();
-            }
-        }
-    }
-}
-
-fn strip_markup(html: &str) -> String {
-    crate::shingle::strip_tags(html)
-}
-
-/// Up to 120 characters centred on the match, with URLs and email
-/// addresses replaced by `[redacted]`.
-fn redact_snippet(text: &str, pos: usize, len: usize) -> String {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let ci = chars.iter().position(|(b, _)| *b >= pos).unwrap_or(0);
-    let phrase_chars = text[pos..pos + len].chars().count();
-    let room = 120usize.saturating_sub(phrase_chars);
-    let start = ci.saturating_sub(room / 2);
-    let end = (start + 120).min(chars.len());
-    let window: String = chars[start..end].iter().map(|(_, c)| *c).collect();
-    window
-        .split(' ')
-        .map(|w| {
-            if w.contains("://") || w.starts_with("www.") || (w.contains('@') && w.contains('.')) {
-                "[redacted]"
-            } else {
-                w
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect()
+    Page::parse(html).injection
 }
 
 // ---- CDN / server ---------------------------------------------------------------

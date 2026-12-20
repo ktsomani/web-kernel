@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/ktsomani/web-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ktsomani/web-kernel/actions/workflows/ci.yml)
 
-`web-kernel` is a single-node web crawler built around a zero-database Rust frontier, **`drum-frontier`**: IRLbot-style DRUM deduplication on disk, with 3 dependencies in its default build. It crawls politely (robots.txt, `noindex`, one request in flight per host, per-domain budgets, signed requests) and classifies every page. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP; pages behind bot walls are never rendered.
+`web-kernel` is a single-node web crawler built around a zero-database Rust frontier, **`drum-frontier`**: IRLbot-style DRUM deduplication on disk, with 3 library dependencies in its default build (the binary adds an optional allocator). It crawls politely (robots.txt, `noindex`, one request in flight per host, per-domain budgets, signed requests) and classifies every page. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP; pages behind bot walls are never rendered.
 
 ```mermaid
 flowchart LR
@@ -187,15 +187,33 @@ cargo run --release -p drum-frontier --features census -- census \
 cargo run --release -p drum-frontier --features census -- census-report --input census-out/results.jsonl
 ```
 
-Per domain, strictly in sequence: `robots.txt` (https, then http on a TLS/connect failure), optionally `GET /llms.txt` (4 KiB, validated), then `GET /` only if robots.txt allows it, signed with the existing RFC 9421 / Web Bot Auth signer. The HTML is reduced to one JSON line and dropped.
+Per domain, strictly in sequence: `robots.txt` (https, then http on a TLS/connect failure), optionally `GET /llms.txt` (4 KiB, validated), then `GET /` only if robots.txt allows it, signed with the existing RFC 9421 / Web Bot Auth signer. The homepage is extracted while it streams in, in one pass over the chunks (`lol_html` tokenizer plus one multi-pattern search), so its HTML is never held; what remains is one JSON line.
 
-- **Two-level politeness, BUbiNG-style.** Each host gets 2–3 sequential requests. Each resolved IP has its own semaphore (`--ip-max-inflight`), a minimum gap between dispatches (`--ip-delay-ms`), and exponential backoff after a `429`/`503` (1 s, 2 s, 4 s, capped at 10 s). That way 3,000 parked domains on one shared-hosting IP get a trickle, not a burst. A global semaphore (200) keeps sockets well under a home router's NAT table.
-- **DNS once.** A bounded cache (50K entries) keeps positive and negative answers, so a dead name is never asked twice. At most 64 system lookups run at once, each gets 5 s and one retry, and only NXDOMAIN is cached long: on a first 1K run, 200 simultaneous getaddrinfo calls on Windows turned youtube.com and netflix.com into 72 false DNS timeouts. A home ISP resolver under sustained load can also start answering NXDOMAIN for everything: on a 30K run that once wrote about 21,800 false "no such host" records in 15 s. So a circuit breaker watches the last 200 answers; above 70% failures it pauses all lookups (and with them all dispatch) and probes known-good names with backoff until they resolve again. Every NXDOMAIN is also held back and re-checked from scratch at the end of the run before it is written.
-- **Choice of resolver.** `--dns-mode system` (default) uses the machine's resolver. `doh` asks 1.1.1.1 and 8.8.8.8 over HTTPS; `udp` asks 1.1.1.1, 8.8.8.8 and 9.9.9.9 in turn. Both avoid ISP rate limits and DNS sinkholes. A timeout or SERVFAIL moves on to the next resolver, and an NXDOMAIN needs a second resolver to agree, because Quad9 gives that answer for names on its blocklist. On one Tranco top-1K comparison from an Indian home connection, 19 of the 20 names that the ISP's resolver sent to a dead address reached a live server through `doh` (the other does not resolve), and timeouts fell from 88 to 51. It is also reqwest's resolver, so redirect hops reuse it and every address passes the same SSRF guard as the Live Inspector.
+- **Two-level politeness, BUbiNG-style.** Each host gets 2–3 sequential requests. Each resolved IP has its own semaphore (`--ip-max-inflight`), a minimum gap between dispatches (`--ip-delay-ms`), and exponential backoff after a `429`/`503` (1 s, 2 s, 4 s, capped at 10 s). That way 3,000 parked domains on one shared-hosting IP get a trickle, not a burst. Redirects are followed one hop at a time, and each hop waits for its own address's slot and backoff. A global semaphore (200) keeps sockets well under a home router's NAT table.
+- **DNS once.** A bounded cache (50K entries) keeps positive and negative answers, so a dead name is never asked twice. Entries live as long as their DNS records say, between 60 s and an hour. At most 64 lookups run at once, each gets 5 s and one retry: on a first 1K run, 200 simultaneous getaddrinfo calls on Windows turned youtube.com and netflix.com into 72 false DNS timeouts. A home ISP resolver under sustained load can also start answering NXDOMAIN for everything: on a 30K run that once wrote about 21,800 false "no such host" records in 15 s. So a circuit breaker watches the last 200 answers; above 70% failures it pauses all lookups (and with them all dispatch) and probes known-good names with backoff until they resolve again. Every NXDOMAIN is also held back and re-checked from scratch at the end of the run before it is written.
+- **Choice of resolver.** `--dns-mode doh` (default) asks 1.1.1.1 and 9.9.9.9 over HTTPS from inside the process (`hickory-resolver`); `dot` does so over TLS, and `udp` asks 1.1.1.1, 8.8.8.8 and 9.9.9.9 in plain DNS. All three avoid ISP rate limits and, unless plain DNS is intercepted, DNS sinkholes. `system` uses the machine's resolver, and is the fallback if the public ones cannot be reached. A timeout or SERVFAIL moves on to the next resolver, and an NXDOMAIN needs a second resolver to agree, because Quad9 gives that answer for names on its blocklist. On one Tranco top-1K comparison from an Indian home connection, 19 of the 20 names that the ISP's resolver sent to a dead address reached a live server through `doh` (the other does not resolve), and timeouts fell from 88 to 51. Every address passes the same SSRF guard as the Live Inspector, on every redirect hop, including redirects to a literal IP.
 - **Hard limits.** 3 s connect/TLS, 6 s per request, 3 redirects, 256 KiB robots.txt, and 512 KiB homepage bodies (the stream is dropped at the cap).
 - **Measured per site.** Plain RFC 9309 verdicts at `/` for `*`, GPTBot, OAI-SearchBot, ClaudeBot, Claude-SearchBot, PerplexityBot, ExaSearchBot, Google-Extended, CCBot, Bytespider, Applebot-Extended and Amazonbot, and whether each bot is named. A web page served as robots.txt is counted apart, as a soft 404. Also: `Content-Signal` (incl. `use=`), IETF AIPREF `Content-Usage` (robots.txt rules and response header), Cloudflare's managed block, RSL `License:`, `llms.txt`, and `402` split into `crawler-price` (Pay Per Crawl) and `x402`. The existing classifier separates real content from `200` challenge walls, empty JS shells, SPA shells and near-empty pages (under 250 bytes of text). A scan looks for instruction-override phrases in comments or hidden elements and stores a 120-character redacted snippet. The CDN is read from headers.
 - **Near-duplicates (Broder 1997).** Text is normalized: digit-bearing tokens are dropped, so dates and ray IDs don't split a template. It is cut into 5-word shingles and sketched as 16 × u32 MinHash (64 bytes per page). The report bands sketches 8 × 2 for LSH, verifies candidates at Jaccard ≥ 0.75 and merges them with union-find. Within a bucket, each page is compared with the first page and with the previous one, so 10,000 identical parked pages cost 20,000 comparisons, not 50 million.
 - **Crash-safe resume.** On start, an existing `results.jsonl` is scanned into a set of 8-byte hashes, a torn last line is truncated, and finished domains are skipped. `telemetry.jsonl` (every 5 s) records completed domains, rate, active tasks, current and peak RSS, unique IPs, IP backoff events and error rate. The report sums wall time across resumed runs.
+
+### v1 against v2, 5,000 domains
+
+The same top 5,000 Tranco domains (`YZQXG`), one laptop and home connection, 200 in flight, runs alternated v1, v2, v2, v1 on 20 December 2026. Each figure is the mean of two runs.
+
+| | v1 (`--dns-mode system`) | v2 (`--dns-mode doh`, mimalloc) |
+|---|---|---|
+| Wall time | 93 s | 80 s |
+| Domains/s | 54 | 62 |
+| Peak RSS | 247 MB | 306 MB |
+| DNS errors | 0.51% | 0.17% |
+| Timeouts | 8.7% | 6.1% |
+| `TIME_WAIT` peak | 4,266 | 4,459 |
+
+- **mimalloc costs memory here.** v2 with the Windows allocator (`--no-default-features --features census`, one run) peaked at 259 MB, with the same DNS error rate.
+- **Speed is within the noise of the network.** The two v2 runs took 90 s and 70 s. The DNS gain is steadier: 105 domains that the ISP's resolver sent to a dead address resolved normally in v2.
+- **Streaming did not lower the peak.** Page bodies were not what filled memory, and what does is not yet known.
+- **Classifications agree** on 99.4% of pages fetched by both, the same as between two v1 runs. On 30 of 2,707 pages (1.1%) v2 consistently reads more text: v1 dropped everything after a stray quote inside a tag.
 
 An end-to-end test runs the census against nine local fixture sites. It checks robots gating (a `Disallow: /` site never gets `GET /`), signing, `402`/`429`/challenge/injection detection, resume and the report.
 
@@ -212,7 +230,7 @@ An end-to-end test runs the census against nine local fixture sites. It checks r
 ## Reproduce
 
 ```sh
-# Rust: 237 tests with all features; 82 in the default 3-dependency build
+# Rust: 253 tests with all features; 82 in the default build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
@@ -236,7 +254,7 @@ Needs Rust, Node ≥ 22, npm and `openssl` (for the throwaway signing key, creat
 ## Layout
 
 ```
-crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, classify), inspect (SSE API),
+crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, stream, classify), inspect (SSE API),
                         census/ (signals, report), politeness, shingle, net_guard, CLI
 cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOCKED through
 scripts/                run_hybrid_bench.sh, fixture-server.mjs
