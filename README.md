@@ -1,5 +1,7 @@
 # web-kernel
 
+[![CI](https://github.com/ktsomani/web-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ktsomani/web-kernel/actions/workflows/ci.yml)
+
 `web-kernel` is a single-node web crawler built around a zero-database Rust frontier, **`drum-frontier`**: IRLbot-style DRUM deduplication on disk, with 3 dependencies in its default build. It crawls politely (robots.txt, `noindex`, one request in flight per host, per-domain budgets, signed requests) and classifies every page. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP; pages behind bot walls are never rendered.
 
 ```mermaid
