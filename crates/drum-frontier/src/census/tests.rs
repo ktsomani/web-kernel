@@ -172,6 +172,13 @@ async fn serve_site(listener: TcpListener, idx: usize, site: Site, hits: Arc<Mut
     }
 }
 
+fn by_rank_dns_failed(recs: &[Value], rank: u64) -> bool {
+    recs.iter()
+        .find(|v| v["rank"] == rank)
+        .and_then(|v| v["outcome"].as_str())
+        .is_some_and(|o| o.starts_with("dns_"))
+}
+
 fn read_records(path: &Path) -> Vec<Value> {
     fs::read_to_string(path)
         .unwrap()
@@ -200,6 +207,8 @@ async fn end_to_end_census_resume_and_report() {
         csv.push_str(&format!("{},127.0.0.1:{}\n", i + 1, l.local_addr().unwrap().port()));
         tokio::spawn(serve_site(l, i, *site, Arc::clone(&hits)));
     }
+    // A name that never resolves: held back, re-checked, then written.
+    csv.push_str("10,nonexistent-census-zz9.invalid\n");
     let dir = tmp("e2e");
     let input = dir.join("tranco.csv");
     fs::write(&input, csv).unwrap();
@@ -220,13 +229,18 @@ async fn end_to_end_census_resume_and_report() {
     cfg.signer = Some(HttpSigner::new(ed25519_dalek::SigningKey::from_bytes(&[7; 32])));
 
     let s = run(cfg.clone()).await.unwrap();
-    assert_eq!(s.surveyed, 9);
+    assert_eq!(s.surveyed, 10);
+    // The .invalid name is held back and re-checked once (zero if the OS
+    // reports it as a resolver error rather than NXDOMAIN).
+    assert!(s.nx_deferred <= 1);
+    assert_eq!(s.nx_recovered, 0);
     assert!(s.ip_backoff_events >= 1, "the 429 backs the IP off");
     assert_eq!(s.unique_ips, 1);
 
     let results = cfg.out_dir.join(RESULTS_FILE);
     let recs = read_records(&results);
-    assert_eq!(recs.len(), 9);
+    assert_eq!(recs.len(), 10);
+    assert!(by_rank_dns_failed(&recs, 10));
     let by_rank = |r: u64| recs.iter().find(|v| v["rank"] == r).unwrap().clone();
 
     let open = by_rank(1);
@@ -271,13 +285,13 @@ async fn end_to_end_census_resume_and_report() {
     let before = hits.lock().unwrap().len();
     let again = run(cfg.clone()).await.unwrap();
     assert_eq!(again.surveyed, 0);
-    assert_eq!(again.skipped_done, 9);
-    assert_eq!(read_records(&results).len(), 9);
+    assert_eq!(again.skipped_done, 10);
+    assert_eq!(read_records(&results).len(), 10);
     assert_eq!(hits.lock().unwrap().len(), before);
 
     // Report.
     let (summary, md) = report::build(&results, Some(&cfg.out_dir.join(TELEMETRY_FILE))).unwrap();
-    assert_eq!(summary["records"], 9);
+    assert_eq!(summary["records"], 10);
     assert_eq!(summary["near_duplicates"]["clusters_size_3_plus"], 1);
     assert_eq!(summary["near_duplicates"]["domains_in_clusters_size_3_plus"], 3);
     assert_eq!(summary["prompt_injection"].as_array().unwrap().len(), 1);

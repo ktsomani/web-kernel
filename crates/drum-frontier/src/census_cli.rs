@@ -24,7 +24,11 @@ options:
   --concurrency N          domains in flight at once        (default 200)
   --ip-max-inflight N      requests in flight per IP         (default 4)
   --ip-delay-ms MS         minimum gap per IP, ms            (default 75)
-  --probe-llms-txt BOOL    HEAD /llms.txt as well            (default false)
+  --dns-mode MODE          system | doh | udp                (default system)
+                           doh: 1.1.1.1 and 8.8.8.8 over HTTPS; udp: plain
+                           DNS to 1.1.1.1, 8.8.8.8 and 9.9.9.9. Use one when
+                           your ISP's resolver rate-limits or blocks names
+  --probe-llms-txt BOOL    GET and validate /llms.txt too    (default false)
   --user-agent UA          (default web-kernel/<version> (+repo URL))
   --sign-key FILE.pem      Ed25519 key: sign requests (RFC 9421)
   --signature-agent URL    Web Bot Auth key directory (sets tag web-bot-auth)
@@ -94,6 +98,7 @@ fn run_census(args: &[String]) -> Result<(), String> {
             "--concurrency" => cfg.concurrency = num(val()?)?.clamp(1, 2_000) as usize,
             "--ip-max-inflight" => cfg.ip.max_inflight = num(val()?)?.clamp(1, 64) as usize,
             "--ip-delay-ms" => cfg.ip.delay = Duration::from_millis(num(val()?)?),
+            "--dns-mode" => cfg.dns_mode = val()?.parse().map_err(|e| format!("{arg}: {e}"))?,
             "--probe-llms-txt" => cfg.probe_llms_txt = parse_bool(arg, &val()?)?,
             "--user-agent" => cfg.user_agent = val()?,
             "--sign-key" => sign_key = Some(PathBuf::from(val()?)),
@@ -116,12 +121,13 @@ fn run_census(args: &[String]) -> Result<(), String> {
     cfg.rss_peak = peak_rss_bytes;
 
     eprintln!(
-        "census: {} -> {} | {} domains in flight, <= {} per IP, {} ms apart | UA {:?}{}{}",
+        "census: {} -> {} | {} domains in flight, <= {} per IP, {} ms apart | dns {} | UA {:?}{}{}",
         cfg.input.display(),
         cfg.out_dir.display(),
         cfg.concurrency,
         cfg.ip.max_inflight,
         cfg.ip.delay.as_millis(),
+        cfg.dns_mode.as_str(),
         cfg.user_agent,
         if cfg.signer.is_some() { " | signed" } else { " | unsigned (no --sign-key)" },
         if cfg.probe_llms_txt { " | llms.txt" } else { "" },

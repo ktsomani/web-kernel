@@ -224,6 +224,10 @@ pub struct TelemetrySummary {
     pub ip_backoff_events: u64,
     pub peak_active_tasks: u64,
     pub last_error_rate: f64,
+    pub dns_degraded_events: u64,
+    pub dns_degraded_s: u64,
+    pub nx_deferred: u64,
+    pub nx_recovered: u64,
 }
 
 pub fn summarize_telemetry(path: &Path) -> io::Result<TelemetrySummary> {
@@ -237,6 +241,10 @@ pub fn summarize_telemetry(path: &Path) -> io::Result<TelemetrySummary> {
         t.ip_backoff_events += f("ip_backoff_events") as u64;
         t.unique_ips = t.unique_ips.max(f("unique_ips_seen") as u64);
         t.last_error_rate = f("error_rate");
+        t.dns_degraded_events += f("dns_degraded_events") as u64;
+        t.dns_degraded_s += f("dns_degraded_s") as u64;
+        t.nx_deferred += f("nx_deferred") as u64;
+        t.nx_recovered += f("nx_recovered") as u64;
     };
     for line in BufReader::new(File::open(path)?).lines() {
         let Ok(v) = serde_json::from_str::<Value>(&line?) else {
@@ -437,6 +445,10 @@ pub fn build(results: &Path, telemetry: Option<&Path>) -> io::Result<(Value, Str
             "unique_ips": t.unique_ips,
             "ip_backoff_events": t.ip_backoff_events,
             "peak_active_tasks": t.peak_active_tasks,
+            "dns_degraded_events": t.dns_degraded_events,
+            "dns_degraded_s": t.dns_degraded_s,
+            "nxdomain_rechecked": t.nx_deferred,
+            "nxdomain_recovered_on_recheck": t.nx_recovered,
         })),
     });
 
@@ -639,10 +651,11 @@ fn markdown(
         let _ = writeln!(
             o,
             "**Dead shared addresses.** Each answers for >= {BLOCK_MIN_DOMAINS} domains and fails for \
-             >= {:.0}% of them ({} domains in all). Two different things look like this: an ISP or \
+             >= {:.0}% of them ({} domains in all). Three different things look like this: an ISP or \
              national DNS block (unrelated brands on one sinkhole: a property of the network this \
-             census ran from) and one provider's dead infrastructure names (e.g. a registry's or a \
-             CDN's apex domains). Check the samples before reading either into the site numbers.\n",
+             census ran from), one provider's dead infrastructure names (e.g. a registry's or a CDN's \
+             apex domains), or live sites whose shared redirect leads to a firewall that never \
+             answers. Check the samples before reading either into the site numbers.\n",
             BLOCK_MIN_FAIL_SHARE * 100.0,
             blocks.iter().map(|b| b.domains).sum::<u64>()
         );
@@ -682,6 +695,8 @@ fn markdown(
                 vec!["peak tasks in flight".into(), t.peak_active_tasks.to_string()],
                 vec!["unique IPs hit".into(), t.unique_ips.to_string()],
                 vec!["IP backoff events (429/503)".into(), t.ip_backoff_events.to_string()],
+                vec!["resolver marked degraded (dispatch paused)".into(), format!("{} times, {} s", t.dns_degraded_events, t.dns_degraded_s)],
+                vec!["NXDOMAIN re-checked at end / resolved on re-check".into(), format!("{} / {}", t.nx_deferred, t.nx_recovered)],
                 vec!["homepage bodies cut at 512 KiB".into(), acc.truncated.to_string()],
             ],
         ),

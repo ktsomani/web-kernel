@@ -47,6 +47,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::crawl::robots::RobotsRules;
 use crate::crawl::signing::HttpSigner;
+use crate::politeness::upstream::{DnsMode, Upstream};
 use crate::politeness::{CachedResolver, DnsCache, IpLimiter, IpLimits};
 use crate::shingle::{fingerprint_page, sketch_to_hex};
 use crate::url_norm::normalize;
@@ -72,6 +73,8 @@ pub struct CensusConfig {
     pub connect_timeout: Duration,
     /// Per DNS attempt (one retry on timeout or resolver error).
     pub dns_timeout: Duration,
+    /// System resolver, or public ones over DoH / UDP.
+    pub dns_mode: DnsMode,
     pub request_timeout: Duration,
     pub max_redirects: usize,
     pub robots_cap: usize,
@@ -111,6 +114,7 @@ impl CensusConfig {
             signer: None,
             connect_timeout: Duration::from_secs(3),
             dns_timeout: Duration::from_secs(5),
+            dns_mode: DnsMode::System,
             request_timeout: Duration::from_secs(6),
             max_redirects: 3,
             robots_cap: 256 * 1024,
@@ -144,6 +148,9 @@ pub struct CensusSummary {
     pub unique_ips: usize,
     pub ip_backoff_events: u64,
     pub peak_rss_bytes: Option<u64>,
+    pub dns_degraded_events: u64,
+    pub nx_deferred: u64,
+    pub nx_recovered: u64,
 }
 
 // ---- Checkpoint -----------------------------------------------------------------
@@ -214,6 +221,10 @@ struct Counters {
     http_402: AtomicU64,
     soft_block: AtomicU64,
     errors: AtomicU64,
+    /// NXDOMAIN answers held back for the end-of-run re-check.
+    nx_deferred: AtomicU64,
+    /// Of those, names that resolved on the re-check.
+    nx_recovered: AtomicU64,
 }
 
 struct Shared {
@@ -223,6 +234,45 @@ struct Shared {
     dns: Arc<DnsCache>,
     ips: IpLimiter,
     counters: Counters,
+    nx_pending: std::sync::Mutex<Vec<(u64, String)>>,
+}
+
+/// Survey one domain and hand its record to the writer. With `defer_nx`,
+/// an NXDOMAIN is not written but kept for the re-check at the end: a
+/// resolver that fails under load answers NXDOMAIN for real names, and a
+/// written record would never be retried.
+async fn finish(shared: Arc<Shared>, rank: u64, domain: String, tx: tokio::sync::mpsc::Sender<String>, defer_nx: bool) {
+    let rec = survey(&shared, rank, &domain).await;
+    let c = &shared.counters;
+    let outcome = rec.get("outcome").and_then(Value::as_str).unwrap_or("");
+    if outcome == "dns_nxdomain" && defer_nx {
+        c.nx_deferred.fetch_add(1, Ordering::Relaxed);
+        shared.nx_pending.lock().unwrap().push((rank, domain));
+        return;
+    }
+    if !defer_nx && outcome != "dns_nxdomain" {
+        c.nx_recovered.fetch_add(1, Ordering::Relaxed);
+    }
+    if rec.get("home_status").and_then(Value::as_u64) == Some(200) {
+        c.http_200.fetch_add(1, Ordering::Relaxed);
+    }
+    match outcome {
+        "http_403" => {
+            c.http_403.fetch_add(1, Ordering::Relaxed);
+        }
+        "http_402" => {
+            c.http_402.fetch_add(1, Ordering::Relaxed);
+        }
+        "challenge" | "js_shell" => {
+            c.soft_block.fetch_add(1, Ordering::Relaxed);
+        }
+        o if TRANSPORT_ERRORS.contains(&o) => {
+            c.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    let _ = tx.send(Value::Object(rec).to_string()).await;
+    c.done.fetch_add(1, Ordering::Relaxed);
 }
 
 fn unix_now() -> u64 {
@@ -391,27 +441,40 @@ async fn survey(shared: &Shared, rank: u64, domain: &str) -> Map<String, Value> 
     rec.insert("rank".into(), json!(rank));
     rec.insert("domain".into(), json!(domain));
     rec.insert("ts".into(), json!(unix_now()));
-    let outcome = match tokio::time::timeout(shared.cfg.domain_deadline, survey_inner(shared, domain, &mut rec)).await {
-        Ok(o) => o,
-        Err(_) => "domain_timeout".to_owned(),
+    // DNS is outside the per-domain deadline: a lookup parked while the
+    // resolver is degraded must not turn into a false `domain_timeout`.
+    let outcome = match resolve_domain(shared, domain, &mut rec).await {
+        Err(o) => o,
+        Ok((host, ip)) => {
+            match tokio::time::timeout(shared.cfg.domain_deadline, visit(shared, &host, ip, &mut rec)).await {
+                Ok(o) => o,
+                Err(_) => "domain_timeout".to_owned(),
+            }
+        }
     };
     rec.insert("outcome".into(), json!(outcome));
     rec
 }
 
-async fn survey_inner(shared: &Shared, domain: &str, rec: &mut Map<String, Value>) -> String {
+/// Validate the domain and resolve it: `(host[:port], first address)`, or
+/// the outcome label when that fails.
+async fn resolve_domain(
+    shared: &Shared,
+    domain: &str,
+    rec: &mut Map<String, Value>,
+) -> Result<(String, IpAddr), String> {
     let root = match normalize(&format!("https://{domain}/")) {
         Ok(u) => u,
-        Err(_) => return "invalid_domain".into(),
+        Err(_) => return Err("invalid_domain".into()),
     };
     // `host[:port]`: the port only appears for non-default ports (tests).
     let host = match Url::parse(root.as_str()) {
         Ok(u) => match (u.host_str(), u.port()) {
             (Some(h), Some(p)) => format!("{h}:{p}"),
             (Some(h), None) => h.to_owned(),
-            _ => return "invalid_domain".into(),
+            _ => return Err("invalid_domain".into()),
         },
-        Err(_) => return "invalid_domain".into(),
+        Err(_) => return Err("invalid_domain".into()),
     };
     let dns_name = root.host().to_owned();
 
@@ -420,13 +483,17 @@ async fn survey_inner(shared: &Shared, domain: &str, rec: &mut Map<String, Value
         Ok(ips) => ips,
         Err(e) => {
             rec.insert("dns".into(), json!(e.label()));
-            return e.label().into();
+            return Err(e.label().into());
         }
     };
     let ip = ips[0];
     rec.insert("dns".into(), json!("ok"));
     rec.insert("ip".into(), json!(ip.to_string()));
+    Ok((host, ip))
+}
 
+/// robots.txt, llms.txt and the homepage, one after another.
+async fn visit(shared: &Shared, host: &str, ip: IpAddr, rec: &mut Map<String, Value>) -> String {
     // robots.txt, with an http:// fallback for broken TLS / no :443.
     let mut scheme = "https";
     let robots_url = |scheme: &str| Url::parse(&format!("{scheme}://{host}/robots.txt")).expect("valid host");
@@ -626,6 +693,12 @@ fn telemetry_line(shared: &Shared, t0: Instant, concurrency: usize, sem: &Semaph
         "ip_backoff_events": shared.ips.backoff_events(),
         "dns_cache_entries": shared.dns.len(),
         "dns_retries": shared.dns.retries.load(Ordering::Relaxed),
+        "dns_mode": shared.cfg.dns_mode.as_str(),
+        "dns_degraded": shared.dns.is_degraded(),
+        "dns_degraded_events": shared.dns.degraded_events.load(Ordering::Relaxed),
+        "dns_degraded_s": shared.dns.degraded_ms.load(Ordering::Relaxed) / 1000,
+        "nx_deferred": c.nx_deferred.load(Ordering::Relaxed),
+        "nx_recovered": c.nx_recovered.load(Ordering::Relaxed),
         "error_rate": if done > 0 { ((c.errors.load(Ordering::Relaxed) as f64 / done as f64) * 10_000.0).round() / 10_000.0 } else { 0.0 },
     })
 }
@@ -668,6 +741,7 @@ pub async fn run(cfg: CensusConfig) -> io::Result<CensusSummary> {
 
     let dns = Arc::new(
         DnsCache::new(cfg.dns_cache_entries, cfg.dns_timeout)
+            .with_upstream(Upstream::new(cfg.dns_mode).map_err(io::Error::other)?)
             .allow_private(cfg.allow_private_addresses),
     );
     let client = reqwest::Client::builder()
@@ -691,6 +765,7 @@ pub async fn run(cfg: CensusConfig) -> io::Result<CensusSummary> {
         client,
         dns,
         counters: Counters::default(),
+        nx_pending: std::sync::Mutex::new(Vec::new()),
     });
 
     // Writer thread: the only owner of results.jsonl.
@@ -767,33 +842,29 @@ pub async fn run(cfg: CensusConfig) -> io::Result<CensusSummary> {
         let shared = Arc::clone(&shared);
         let tx = tx.clone();
         tokio::spawn(async move {
-            let rec = survey(&shared, rank, &domain).await;
-            let c = &shared.counters;
-            if rec.get("home_status").and_then(Value::as_u64) == Some(200) {
-                c.http_200.fetch_add(1, Ordering::Relaxed);
-            }
-            match rec.get("outcome").and_then(Value::as_str).unwrap_or("") {
-                "http_403" => {
-                    c.http_403.fetch_add(1, Ordering::Relaxed);
-                }
-                "http_402" => {
-                    c.http_402.fetch_add(1, Ordering::Relaxed);
-                }
-                "challenge" | "js_shell" => {
-                    c.soft_block.fetch_add(1, Ordering::Relaxed);
-                }
-                o if TRANSPORT_ERRORS.contains(&o) => {
-                    c.errors.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
-            }
-            let _ = tx.send(Value::Object(rec).to_string()).await;
-            c.done.fetch_add(1, Ordering::Relaxed);
+            finish(shared, rank, domain, tx, true).await;
+            drop(permit);
+        });
+    }
+    // Wait for every task: they each hold a permit until done.
+    drop(sem.acquire_many(concurrency as u32).await.expect("never closed"));
+
+    // Re-check every NXDOMAIN from scratch (our cache entry dropped), now
+    // that the resolver has had time to recover; only these answers are
+    // written.
+    let pending = std::mem::take(&mut *shared.nx_pending.lock().unwrap());
+    shared.dns.set_recheck_mode(true);
+    for (rank, domain) in pending {
+        shared.dns.forget(&domain);
+        let permit = Arc::clone(&sem).acquire_owned().await.expect("never closed");
+        let shared = Arc::clone(&shared);
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            finish(shared, rank, domain, tx, false).await;
             drop(permit);
         });
     }
     drop(tx);
-    // Wait for every task: they each hold a permit until done.
     let _all = sem.acquire_many(concurrency as u32).await.expect("never closed");
     ticker.abort();
     tokio::task::spawn_blocking(move || writer.join())
@@ -821,6 +892,9 @@ pub async fn run(cfg: CensusConfig) -> io::Result<CensusSummary> {
         unique_ips: shared.ips.unique_ips(),
         ip_backoff_events: shared.ips.backoff_events(),
         peak_rss_bytes: (shared.cfg.rss_peak)(),
+        dns_degraded_events: shared.dns.degraded_events.load(Ordering::Relaxed),
+        nx_deferred: shared.counters.nx_deferred.load(Ordering::Relaxed),
+        nx_recovered: shared.counters.nx_recovered.load(Ordering::Relaxed),
     })
 }
 

@@ -9,11 +9,13 @@
 //!   `503`, so 3,000 parked domains on one shared-hosting box, or one
 //!   anycast edge address, get a trickle rather than a burst.
 //!
-//! [`DnsCache`] resolves each name once through the system resolver and
-//! keeps positive and negative answers for a TTL in a bounded map, so a
+//! [`DnsCache`] resolves each name once, through the system resolver or
+//! public ones ([`upstream`]), and keeps positive and negative answers for a TTL in a bounded map, so a
 //! dead name is never asked twice. It is also the HTTP client's resolver
 //! ([`CachedResolver`]): every connection, redirect hops included, uses the
 //! cached answer and passes the SSRF guard ([`forbidden_ip`]) first.
+
+pub mod upstream;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -25,6 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::net_guard::forbidden_ip;
+use upstream::Upstream;
 
 // ---- DNS --------------------------------------------------------------------
 
@@ -82,7 +85,7 @@ struct DnsInner {
     seq: u64,
 }
 
-/// Bounded positive + negative DNS cache over the system resolver.
+/// Bounded positive + negative DNS cache over an [`Upstream`].
 pub struct DnsCache {
     inner: Mutex<DnsInner>,
     cap: usize,
@@ -94,12 +97,54 @@ pub struct DnsCache {
     /// the OS stub resolver (Windows especially) drops answers when 200 of
     /// them land at once; a few dozen in flight is plenty.
     slots: Semaphore,
+    upstream: Upstream,
     allow_private: bool,
+    health: Mutex<Health>,
+    /// Held by the one task that probes a degraded resolver.
+    prober: tokio::sync::Mutex<()>,
+    /// Probe names; empty = names that resolved earlier in this run.
+    canaries: Vec<String>,
+    probe_backoff_base: Duration,
+    /// Re-check pass: the names asked are mostly real NXDOMAINs, so only
+    /// timeouts/errors count against the resolver, and canaries are probed
+    /// every [`RECHECK_PROBE_EVERY`] lookups instead.
+    recheck: std::sync::atomic::AtomicBool,
+    recheck_count: AtomicU64,
+    pub degraded_events: AtomicU64,
+    /// Milliseconds spent with the resolver marked degraded.
+    pub degraded_ms: AtomicU64,
     pub lookups: AtomicU64,
     pub hits: AtomicU64,
     /// Second attempts after a timeout or resolver error.
     pub retries: AtomicU64,
 }
+
+/// Resolver health over the last [`HEALTH_WINDOW`] upstream answers. When
+/// at least [`DEGRADED_BAD_SHARE`] of them failed (NXDOMAIN, timeout,
+/// error) the resolver itself is presumed broken: a home ISP resolver that
+/// rate-limits answers NXDOMAIN for everything, which once turned 26K real
+/// domains into "no such host" in 15 s. Normal Tranco traffic fails 15-30%
+/// (infrastructure names without an apex record).
+struct Health {
+    window: VecDeque<bool>,
+    bad: usize,
+    degraded_since: Option<Instant>,
+    backoff: Duration,
+    recent_ok: VecDeque<String>,
+}
+
+pub const HEALTH_WINDOW: usize = 200;
+/// Answers needed before the share is trusted.
+pub const HEALTH_MIN: usize = 100;
+pub const DEGRADED_BAD_SHARE: f64 = 0.7;
+/// Longest pause between probes of a degraded resolver.
+pub const PROBE_BACKOFF_CAP: Duration = Duration::from_secs(60);
+/// A failed answer seen while degraded is retried after recovery this many
+/// times before it is believed.
+const DEGRADED_RETRIES: usize = 4;
+
+/// In re-check mode, probe the canaries after this many lookups.
+pub const RECHECK_PROBE_EVERY: u64 = 250;
 
 /// System lookups in flight at once.
 pub const MAX_CONCURRENT_LOOKUPS: usize = 64;
@@ -133,11 +178,152 @@ impl DnsCache {
             negative_ttl,
             timeout,
             slots: Semaphore::new(MAX_CONCURRENT_LOOKUPS),
+            upstream: Upstream::system(),
             allow_private: false,
+            health: Mutex::new(Health {
+                window: VecDeque::with_capacity(HEALTH_WINDOW),
+                bad: 0,
+                degraded_since: None,
+                backoff: Duration::from_secs(5),
+                recent_ok: VecDeque::new(),
+            }),
+            prober: tokio::sync::Mutex::new(()),
+            canaries: Vec::new(),
+            probe_backoff_base: Duration::from_secs(5),
+            recheck: std::sync::atomic::AtomicBool::new(false),
+            recheck_count: AtomicU64::new(0),
+            degraded_events: AtomicU64::new(0),
+            degraded_ms: AtomicU64::new(0),
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             retries: AtomicU64::new(0),
         }
+    }
+
+    /// Ask `upstream` instead of the system resolver.
+    pub fn with_upstream(mut self, upstream: Upstream) -> DnsCache {
+        self.upstream = upstream;
+        self
+    }
+
+    /// Fixed probe names and first probe pause (tests).
+    pub fn with_probe(mut self, canaries: &[&str], backoff: Duration) -> DnsCache {
+        self.canaries = canaries.iter().map(|c| c.to_string()).collect();
+        self.probe_backoff_base = backoff;
+        self.health.lock().unwrap().backoff = backoff;
+        self
+    }
+
+    /// Enter or leave re-check mode (see the `recheck` field).
+    pub fn set_recheck_mode(&self, on: bool) {
+        self.recheck.store(on, Ordering::Relaxed);
+        let mut h = self.health.lock().unwrap();
+        h.window.clear();
+        h.bad = 0;
+    }
+
+    fn mark_degraded(&self) {
+        let mut h = self.health.lock().unwrap();
+        if h.degraded_since.is_none() {
+            h.degraded_since = Some(Instant::now());
+            self.degraded_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether at least two of three canary names resolve right now.
+    async fn canaries_ok(&self) -> bool {
+        let names: Vec<String> = {
+            let h = self.health.lock().unwrap();
+            if self.canaries.is_empty() {
+                h.recent_ok.iter().rev().step_by(7).take(3).cloned().collect()
+            } else {
+                self.canaries.clone()
+            }
+        };
+        if names.is_empty() {
+            return true; // nothing to compare against yet
+        }
+        let mut ok = 0;
+        for n in &names {
+            let _slot = self.slots.acquire().await.expect("never closed");
+            let answer = self.upstream.query(n, self.timeout).await;
+            ok += usize::from(answer.is_ok_and(|ips| !ips.is_empty()));
+        }
+        ok >= 2.min(names.len())
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.health.lock().unwrap().degraded_since.is_some()
+    }
+
+    /// Record one upstream answer; trips the breaker on a failure flood.
+    pub fn record_health(&self, ok: bool) {
+        let mut h = self.health.lock().unwrap();
+        h.window.push_back(!ok);
+        if !ok {
+            h.bad += 1;
+        }
+        if h.window.len() > HEALTH_WINDOW && h.window.pop_front() == Some(true) {
+            h.bad -= 1;
+        }
+        if h.degraded_since.is_none()
+            && h.window.len() >= HEALTH_MIN
+            && h.bad as f64 >= DEGRADED_BAD_SHARE * h.window.len() as f64
+        {
+            h.degraded_since = Some(Instant::now());
+            self.degraded_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Keep a name that really resolved as a future canary. Separate from
+    /// [`record_health`](Self::record_health): in the re-check pass an
+    /// NXDOMAIN is healthy, but as a canary it would fail every probe and
+    /// park the census for good.
+    fn remember_canary(&self, host: &str) {
+        let mut h = self.health.lock().unwrap();
+        h.recent_ok.push_back(host.to_owned());
+        if h.recent_ok.len() > 64 {
+            h.recent_ok.pop_front();
+        }
+    }
+
+    /// Return at once if the resolver is healthy; otherwise wait while one
+    /// task probes it with backoff (5 s doubling to 60 s) until at least
+    /// two of three canary names resolve. Every caller waits, so the census
+    /// stops dispatching new domains until DNS works again.
+    async fn wait_healthy(&self) {
+        loop {
+            if !self.is_degraded() {
+                return;
+            }
+            let Ok(_probe) = self.prober.try_lock() else {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            };
+            let pause = self.health.lock().unwrap().backoff;
+            tokio::time::sleep(pause).await;
+            let healthy = self.canaries_ok().await;
+            let mut h = self.health.lock().unwrap();
+            if healthy {
+                if let Some(since) = h.degraded_since.take() {
+                    self.degraded_ms
+                        .fetch_add(since.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                h.window.clear();
+                h.bad = 0;
+                // A canary answered from the OS cache can fake a recovery:
+                // keep part of the backoff so a re-trip waits longer.
+                h.backoff = (h.backoff / 2).max(self.probe_backoff_base);
+            } else {
+                h.backoff = (h.backoff * 2).min(PROBE_BACKOFF_CAP);
+            }
+        }
+    }
+
+    /// Drop a cached answer so the next lookup asks upstream again.
+    pub fn forget(&self, host: &str) {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.inner.lock().unwrap().map.remove(&host);
     }
 
     /// Skip the SSRF guard (local fixture tests only).
@@ -196,11 +382,7 @@ impl DnsCache {
 
     async fn resolve_once(&self, host: &str) -> Answer {
         let _slot = self.slots.acquire().await.expect("never closed");
-        match tokio::time::timeout(self.timeout, tokio::net::lookup_host((host, 0))).await {
-            Err(_) => Err(DnsFailure::Timeout),
-            Ok(Err(e)) => Err(classify_dns_error(&e)),
-            Ok(Ok(addrs)) => usable(addrs.map(|a| a.ip()).collect(), self.allow_private),
-        }
+        usable(self.upstream.query(host, self.timeout).await?, self.allow_private)
     }
 
     /// Resolve `host`: usable addresses, IPv4 first, or why there are none.
@@ -214,12 +396,42 @@ impl DnsCache {
         let answer = match host.parse::<IpAddr>() {
             Ok(ip) => usable(vec![ip], self.allow_private),
             Err(_) => {
-                let mut answer = self.resolve_once(&host).await;
-                if matches!(answer, Err(DnsFailure::Timeout | DnsFailure::Error(_))) {
-                    self.retries.fetch_add(1, Ordering::Relaxed);
-                    answer = self.resolve_once(&host).await;
+                let mut attempt = 0;
+                loop {
+                    self.wait_healthy().await;
+                    let mut answer = self.resolve_once(&host).await;
+                    if matches!(answer, Err(DnsFailure::Timeout | DnsFailure::Error(_))) {
+                        self.retries.fetch_add(1, Ordering::Relaxed);
+                        answer = self.resolve_once(&host).await;
+                    }
+                    let failed = matches!(
+                        answer,
+                        Err(DnsFailure::NxDomain | DnsFailure::Timeout | DnsFailure::Error(_))
+                    );
+                    if answer.is_ok() {
+                        self.remember_canary(&host);
+                    }
+                    let recheck = self.recheck.load(Ordering::Relaxed);
+                    if recheck {
+                        // NXDOMAIN is the expected answer here; only errors
+                        // count, plus a canary probe every so often.
+                        let errored = matches!(answer, Err(DnsFailure::Timeout | DnsFailure::Error(_)));
+                        self.record_health(!errored);
+                        let n = self.recheck_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_multiple_of(RECHECK_PROBE_EVERY) && !self.canaries_ok().await {
+                            self.mark_degraded();
+                        }
+                    } else {
+                        self.record_health(!failed);
+                    }
+                    attempt += 1;
+                    // An answer from a resolver that just went bad is not
+                    // believed: wait for recovery and ask again.
+                    if failed && self.is_degraded() && attempt < DEGRADED_RETRIES {
+                        continue;
+                    }
+                    break answer;
                 }
-                answer
             }
         };
         self.insert(&host, answer.clone());
@@ -591,6 +803,94 @@ mod tests {
         );
         assert_eq!(usable(vec![], false), Err(DnsFailure::NxDomain));
         assert!(usable(vec![ip("127.0.0.1")], true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn breaker_trips_on_failure_flood_and_recovers() {
+        let c = DnsCache::new(100, Duration::from_secs(1))
+            .with_probe(&["127.0.0.1", "127.0.0.2", "127.0.0.3"], Duration::from_millis(20));
+        // Normal Tranco mix: a quarter of names have no address.
+        for i in 0..300 {
+            c.record_health(i % 4 != 0);
+        }
+        assert!(!c.is_degraded());
+        // The resolver starts saying NXDOMAIN to everything.
+        for _ in 0..150 {
+            c.record_health(false);
+        }
+        assert!(c.is_degraded());
+        assert_eq!(c.degraded_events.load(Ordering::Relaxed), 1);
+        // Waiters block until the canaries resolve, then the window resets.
+        tokio::time::timeout(Duration::from_secs(2), c.wait_healthy())
+            .await
+            .expect("recovers once canaries answer");
+        assert!(!c.is_degraded());
+        assert!(c.degraded_ms.load(Ordering::Relaxed) >= 15);
+        c.record_health(false);
+        assert!(!c.is_degraded(), "one failure after recovery does not re-trip");
+    }
+
+    #[tokio::test]
+    async fn recheck_mode_tolerates_an_nxdomain_flood() {
+        let c = DnsCache::new(100, Duration::from_secs(1));
+        c.set_recheck_mode(true);
+        // In re-check mode callers record "not an error" for NXDOMAIN.
+        for _ in 0..300 {
+            c.record_health(true);
+        }
+        assert!(!c.is_degraded());
+        // Real resolver errors still trip it.
+        for _ in 0..150 {
+            c.record_health(false);
+        }
+        assert!(c.is_degraded());
+    }
+
+    /// The whole re-check pass against a local DNS server: far more
+    /// NXDOMAINs than one probe interval, no trip, no hang.
+    #[tokio::test]
+    async fn recheck_pass_of_real_nxdomains_never_trips() {
+        let good = std::net::Ipv4Addr::new(93, 184, 216, 34);
+        let dns = upstream::tests::server(move |n| {
+            Some(if n.starts_with("ok") { (0, vec![good]) } else { (3, vec![]) })
+        })
+        .await;
+        let c = DnsCache::new(5_000, Duration::from_secs(2))
+            .with_upstream(Upstream::udp(vec![dns]))
+            .with_probe(&[], Duration::from_millis(20));
+        for i in 0..30 {
+            assert!(c.lookup(&format!("ok{i}.test")).await.is_ok());
+        }
+        c.set_recheck_mode(true);
+        let pass = async {
+            for i in 0..RECHECK_PROBE_EVERY * 3 {
+                let a = c.lookup(&format!("gone{i}.test")).await;
+                assert_eq!(a, Err(DnsFailure::NxDomain));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), pass)
+            .await
+            .expect("the pass must not park itself");
+        assert_eq!(c.degraded_events.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn degraded_resolver_holds_callers_until_canaries_answer() {
+        let c = Arc::new(
+            DnsCache::new(100, Duration::from_millis(200))
+                .with_probe(&["nonexistent.invalid", "also.invalid", "127.0.0.1"], Duration::from_millis(20)),
+        );
+        for _ in 0..HEALTH_MIN {
+            c.record_health(false);
+        }
+        assert!(c.is_degraded());
+        // Only one of three canaries resolves: still degraded, so a lookup
+        // stays parked instead of returning a bogus NXDOMAIN.
+        let c2 = Arc::clone(&c);
+        let parked = tokio::spawn(async move { c2.lookup("example.invalid").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!parked.is_finished(), "lookup waits while the resolver is degraded");
+        parked.abort();
     }
 
     #[tokio::test]
