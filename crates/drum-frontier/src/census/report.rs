@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::signals::{BOTS, SHELL_MAX_TEXT_BYTES};
+use super::signals::{BOTS, BOTS_SINCE_V2, SHELL_MAX_TEXT_BYTES};
 use super::TRANSPORT_ERRORS;
 use crate::shingle::{lsh_clusters, sketch_from_hex, Sketch};
 
@@ -33,9 +33,59 @@ pub const DUP_MIN_CLUSTER: usize = 3;
 #[derive(Default, Clone)]
 struct Tier {
     domains: u64,
+    /// Domains serving a robots.txt that is not a soft 404.
     with_robots: u64,
+    /// Of those, the ones whose record checked the newer bots too.
+    with_robots_v2: u64,
     blocked: Vec<u64>,
     named: Vec<u64>,
+}
+
+impl Tier {
+    /// Robots files in which bot `i` was looked for.
+    fn checked(&self, i: usize) -> u64 {
+        if BOTS_SINCE_V2.contains(&BOTS[i]) {
+            self.with_robots_v2
+        } else {
+            self.with_robots
+        }
+    }
+}
+
+/// What a `2xx` answer for robots.txt was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Robots {
+    /// A robots file (checked by body, or it holds a directive).
+    File,
+    /// A web page, seen in the response.
+    Soft404,
+    /// An older record whose robots.txt and homepage have the same size and
+    /// no directive: the site answers every URL with one page.
+    Soft404Inferred,
+    /// An older record with no directive: a plain file, or an HTML page
+    /// that nothing in the record gives away. Counted as a file.
+    Unverified,
+}
+
+fn robots_kind(v: &Value) -> Option<Robots> {
+    let n = |k: &str| v.get(k).and_then(Value::as_u64);
+    if !n("robots_status").is_some_and(|s| (200..300).contains(&s)) {
+        return None;
+    }
+    if let Some(soft) = v.get("robots_soft_404").and_then(Value::as_bool) {
+        return Some(if soft { Robots::Soft404 } else { Robots::File });
+    }
+    let filled = |k: &str| v.get(k).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let directive = filled("bots_named")
+        || filled("bots_blocked")
+        || ["cf_managed", "content_signal", "rsl_license"].iter().any(|k| v.get(k).is_some());
+    Some(if directive {
+        Robots::File
+    } else if n("robots_bytes").is_some_and(|b| b > 0 && n("raw_bytes") == Some(b)) {
+        Robots::Soft404Inferred
+    } else {
+        Robots::Unverified
+    })
 }
 
 #[derive(Default)]
@@ -50,6 +100,17 @@ struct Acc {
     content_signal_pairs: BTreeMap<String, u64>,
     content_signal_use: u64,
     cf_managed: u64,
+    robots_soft_404: u64,
+    robots_soft_404_inferred: u64,
+    robots_unverified: u64,
+    /// Sites blocking at least one AI bot: any, those that leave `*` open,
+    /// and how many of the latter use Cloudflare's managed file.
+    ai_blocked: u64,
+    ai_selective: u64,
+    ai_selective_cf: u64,
+    usage_robots: u64,
+    usage_header: u64,
+    usage_pairs: BTreeMap<String, u64>,
     rsl: u64,
     llms_probed: u64,
     llms_found: u64,
@@ -120,7 +181,15 @@ impl Acc {
 
         // Bot leaderboard by rank tier.
         let rank = n("rank").unwrap_or(u64::MAX);
-        let has_robots = n("robots_status").is_some_and(|s| (200..300).contains(&s));
+        let kind = robots_kind(v);
+        match kind {
+            Some(Robots::Soft404) => self.robots_soft_404 += 1,
+            Some(Robots::Soft404Inferred) => self.robots_soft_404_inferred += 1,
+            Some(Robots::Unverified) => self.robots_unverified += 1,
+            _ => {}
+        }
+        let has_robots = matches!(kind, Some(Robots::File | Robots::Unverified));
+        let v2 = v.get("robots_soft_404").is_some();
         let list = |k: &str| -> Vec<&str> {
             v.get(k)
                 .and_then(Value::as_array)
@@ -135,6 +204,7 @@ impl Acc {
             t.domains += 1;
             if has_robots {
                 t.with_robots += 1;
+                t.with_robots_v2 += u64::from(v2);
             }
             for (i, bot) in BOTS.iter().enumerate() {
                 if blocked.contains(bot) {
@@ -146,7 +216,29 @@ impl Acc {
             }
         }
 
+        if blocked.iter().any(|b| *b != "*") {
+            self.ai_blocked += 1;
+            if !blocked.contains(&"*") {
+                self.ai_selective += 1;
+                self.ai_selective_cf += u64::from(v.get("cf_managed").is_some());
+            }
+        }
+
         // AI-era signals.
+        for (key, place) in [("content_usage_robots", "robots.txt"), ("content_usage_header", "header")] {
+            let Some(usage) = v.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            if key == "content_usage_robots" {
+                self.usage_robots += 1;
+            } else {
+                self.usage_header += 1;
+            }
+            for (k, allowed) in usage {
+                let yn = if allowed.as_bool() == Some(true) { "y" } else { "n" };
+                bump(&mut self.usage_pairs, format!("{place}: {k}={yn}"));
+            }
+        }
         if let Some(cs) = v.get("content_signal").and_then(Value::as_object) {
             self.content_signal += 1;
             if cs.contains_key("use") {
@@ -396,14 +488,20 @@ pub fn build(results: &Path, telemetry: Option<&Path>) -> io::Result<(Value, Str
                 .iter()
                 .enumerate()
                 .map(|(i, b)| {
+                    if t.checked(i) == 0 {
+                        return json!({"bot": b, "measured": false});
+                    }
                     json!({"bot": b, "blocked": t.blocked[i], "named": t.named[i],
-                           "blocked_pct_of_robots": pct(t.blocked[i], t.with_robots)})
+                           "blocked_pct_of_robots": pct(t.blocked[i], t.checked(i))})
                 })
                 .collect();
             json!({"tier": name, "domains": t.domains, "with_robots_txt": t.with_robots, "bots": bots})
         })
         .collect();
 
+    let files = acc.tiers.last().map_or(0, |t| t.with_robots);
+    let manual = acc.ai_selective - acc.ai_selective_cf;
+    let measured_v2 = acc.tiers.last().is_some_and(|t| t.with_robots_v2 > 0);
     let summary = json!({
         "records": acc.records,
         "unparseable_lines": acc.bad_lines,
@@ -411,12 +509,34 @@ pub fn build(results: &Path, telemetry: Option<&Path>) -> io::Result<(Value, Str
         "transport_errors": transport,
         "home_status": acc.home_status,
         "robots_status": acc.robots_status,
+        "robots_txt": {
+            "answered_2xx": files + acc.robots_soft_404 + acc.robots_soft_404_inferred,
+            "robots_soft_404": acc.robots_soft_404 + acc.robots_soft_404_inferred,
+            "robots_soft_404_inferred": acc.robots_soft_404_inferred,
+            "files": files,
+            "files_unverified": acc.robots_unverified,
+        },
+        "ai_blocking": {
+            "any_ai_bot": acc.ai_blocked,
+            "any_ai_bot_pct": pct(acc.ai_blocked, files),
+            "selective": acc.ai_selective,
+            "selective_pct": pct(acc.ai_selective, files),
+            "selective_cloudflare_managed": acc.ai_selective_cf,
+            "selective_cloudflare_managed_pct": pct(acc.ai_selective_cf, files),
+            "selective_manual": manual,
+            "selective_manual_pct": pct(manual, files),
+        },
         "bot_blocks_by_tier": tiers_json,
         "adoption": {
             "content_signal": acc.content_signal,
             "content_signal_with_use": acc.content_signal_use,
             "content_signal_pairs": acc.content_signal_pairs,
             "cloudflare_managed_robots": acc.cf_managed,
+            "content_usage": measured_v2.then(|| json!({
+                "robots_txt": acc.usage_robots,
+                "header": acc.usage_header,
+                "values": acc.usage_pairs,
+            })),
             "rsl_license": acc.rsl,
             "llms_txt_probed": acc.llms_probed,
             "llms_txt_found": acc.llms_found,
@@ -529,11 +649,43 @@ fn markdown(
     let _ = writeln!(o, "robots.txt status or failure:\n");
     counts_table(&mut o, "robots.txt", &acc.robots_status, total);
 
+    let all = acc.tiers.last().cloned().unwrap_or_default();
+    let files = all.with_robots;
+    let soft = acc.robots_soft_404 + acc.robots_soft_404_inferred;
+    let _ = writeln!(o, "## Who blocks AI crawlers\n");
+    let _ = writeln!(
+        o,
+        "{} sites answered for robots.txt. {soft} of those answers were web pages (soft 404s) and are \
+         left out below.\n",
+        files + soft
+    );
+    if acc.robots_soft_404_inferred + acc.robots_unverified > 0 {
+        let _ = writeln!(
+            o,
+            "Some records predate the HTML check. {} soft 404s are inferred (robots.txt and homepage \
+             have the same size, and no directive was found); {} more files hold no directive this \
+             report looks for, and some of them may be web pages too. That makes the percentages \
+             slightly low.\n",
+            acc.robots_soft_404_inferred, acc.robots_unverified
+        );
+    }
+    let row = |name: &str, n: u64| vec![name.to_owned(), n.to_string(), format!("{:.1}", pct(n, files))];
+    table(
+        &mut o,
+        &["robots.txt at `/`", "sites", "% of files"],
+        vec![
+            row("blocks at least one AI bot", acc.ai_blocked),
+            row("... but not crawlers in general (`*`)", acc.ai_selective),
+            row("...... with Cloudflare's managed file", acc.ai_selective_cf),
+            row("...... without it", acc.ai_selective - acc.ai_selective_cf),
+        ],
+    );
+
     let _ = writeln!(o, "## robots.txt blocks at `/`, by bot and rank tier\n");
     let _ = writeln!(
         o,
         "Plain RFC 9309 per bot (its own group, else `*`). Percent of domains in the tier \
-         that serve a robots.txt; \"named\" = the file has a group for that bot.\n"
+         that serve a real robots.txt; \"named\" = the file has a group for that bot.\n"
     );
     let tiers: Vec<(&Tier, &str)> = distinct_tiers(acc)
         .into_iter()
@@ -545,16 +697,18 @@ fn markdown(
     }
     header.push("named (all)".into());
     let mut order: Vec<usize> = (0..BOTS.len()).collect();
-    let all = acc.tiers.last().cloned().unwrap_or_default();
     order.sort_by(|&a, &b| all.blocked[b].cmp(&all.blocked[a]).then(a.cmp(&b)));
     let rows = order
         .iter()
         .map(|&i| {
             let mut r = vec![format!("`{}`", BOTS[i])];
             for (t, _) in &tiers {
-                r.push(format!("{} ({:.1}%)", t.blocked[i], pct(t.blocked[i], t.with_robots)));
+                r.push(match t.checked(i) {
+                    0 => "not measured".into(),
+                    n => format!("{} ({:.1}%)", t.blocked[i], pct(t.blocked[i], n)),
+                });
             }
-            r.push(all.named[i].to_string());
+            r.push(if all.checked(i) == 0 { "-".into() } else { all.named[i].to_string() });
             r
         })
         .collect();
@@ -565,6 +719,14 @@ fn markdown(
         vec!["`Content-Signal` in robots.txt".into(), acc.content_signal.to_string()],
         vec!["... with `use=`".into(), acc.content_signal_use.to_string()],
         vec!["Cloudflare managed robots.txt".into(), acc.cf_managed.to_string()],
+        vec![
+            "`Content-Usage` (IETF AIPREF) in robots.txt / as a header".into(),
+            if all.with_robots_v2 == 0 {
+                "not measured".into()
+            } else {
+                format!("{} / {}", acc.usage_robots, acc.usage_header)
+            },
+        ],
         vec!["RSL `License:` directive".into(), acc.rsl.to_string()],
         vec![
             "`llms.txt` (200, text/plain or text/markdown)".into(),
@@ -582,6 +744,9 @@ fn markdown(
     if !acc.llms_reject.is_empty() {
         let _ = writeln!(o, "`/llms.txt` answers rejected as not a real llms.txt (a plain 404 is not counted):\n");
         counts_table(&mut o, "rejection", &acc.llms_reject, acc.llms_reject.values().sum());
+    }
+    if !acc.usage_pairs.is_empty() {
+        counts_table(&mut o, "Content-Usage value for `/`", &acc.usage_pairs, acc.usage_robots + acc.usage_header);
     }
     if !acc.content_signal_pairs.is_empty() {
         counts_table(&mut o, "Content-Signal value", &acc.content_signal_pairs, acc.content_signal);
@@ -714,6 +879,29 @@ fn markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soft_404s_leave_the_denominator() {
+        let mut acc = Acc::new();
+        // Current records say what the answer was.
+        acc.add(&json!({"rank": 1, "robots_status": 200, "robots_soft_404": false, "bots_named": ["GPTBot"],
+                        "bots_blocked": ["GPTBot", "OAI-SearchBot"], "content_usage_robots": {"train-ai": false}}));
+        acc.add(&json!({"rank": 2, "robots_status": 200, "robots_soft_404": true, "robots_bytes": 900}));
+        // Older ones: managed block, same size as the homepage, and unknown.
+        acc.add(&json!({"rank": 3, "robots_status": 200, "robots_bytes": 50, "raw_bytes": 50, "cf_managed": true,
+                        "bots_named": ["CCBot"], "bots_blocked": ["CCBot"]}));
+        acc.add(&json!({"rank": 4, "robots_status": 200, "robots_bytes": 900, "raw_bytes": 900, "bots_named": [], "bots_blocked": []}));
+        acc.add(&json!({"rank": 5, "robots_status": 200, "robots_bytes": 30, "raw_bytes": 900, "bots_named": [], "bots_blocked": []}));
+        acc.add(&json!({"rank": 6, "robots_status": 404}));
+        let t = acc.tiers.last().unwrap();
+        assert_eq!((t.domains, t.with_robots, t.with_robots_v2), (6, 3, 1));
+        assert_eq!((acc.robots_soft_404, acc.robots_soft_404_inferred, acc.robots_unverified), (1, 1, 1));
+        assert_eq!((acc.ai_blocked, acc.ai_selective, acc.ai_selective_cf), (2, 2, 1));
+        // A bot only newer records looked for has its own denominator.
+        let at = |b: &str| BOTS.iter().position(|x| *x == b).unwrap();
+        assert_eq!((t.checked(at("GPTBot")), t.checked(at("OAI-SearchBot"))), (3, 1));
+        assert_eq!(acc.usage_pairs["robots.txt: train-ai=n"], 1);
+    }
 
     #[test]
     fn older_results_get_the_thin_class() {

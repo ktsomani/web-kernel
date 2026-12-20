@@ -51,7 +51,10 @@ use crate::politeness::upstream::{DnsMode, Upstream};
 use crate::politeness::{CachedResolver, DnsCache, IpLimiter, IpLimits};
 use crate::shingle::{fingerprint_page, sketch_to_hex};
 use crate::url_norm::normalize;
-use signals::{bot_verdicts, cdn_fingerprint, classify_402, page_verdict, robots_signals, scan_injection};
+use signals::{
+    bot_verdicts, cdn_fingerprint, classify_402, header_content_usage, page_verdict, robots_content_usage,
+    robots_is_html, robots_signals, scan_injection,
+};
 
 pub const RESULTS_FILE: &str = "results.jsonl";
 pub const TELEMETRY_FILE: &str = "telemetry.jsonl";
@@ -524,21 +527,15 @@ async fn visit(shared: &Shared, host: &str, ip: IpAddr, rec: &mut Map<String, Va
                     let body = String::from_utf8_lossy(&r.body);
                     rec.insert("robots_bytes".into(), json!(r.body.len()));
                     let root_url = Url::parse(&format!("{scheme}://{host}/")).expect("valid host");
-                    let sig = robots_signals(&body);
-                    if sig.cf_managed {
-                        rec.insert("cf_managed".into(), json!(true));
+                    let soft_404 = robots_is_html(&r.headers, &body);
+                    // Always written: its presence also tells the report
+                    // that this record checked everything below.
+                    rec.insert("robots_soft_404".into(), json!(soft_404));
+                    if !soft_404 {
+                        record_robots(&body, &root_url, rec);
                     }
-                    if !sig.content_signal.is_empty() {
-                        rec.insert("content_signal".into(), json!(sig.content_signal));
-                    }
-                    if !sig.licenses.is_empty() {
-                        rec.insert("rsl_license".into(), json!(sig.licenses));
-                    }
-                    let verdicts = bot_verdicts(&body, &root_url);
-                    let blocked: Vec<&str> = verdicts.iter().filter(|v| v.blocked).map(|v| v.bot).collect();
-                    let named: Vec<&str> = verdicts.iter().filter(|v| v.named).map(|v| v.bot).collect();
-                    rec.insert("bots_blocked".into(), json!(blocked));
-                    rec.insert("bots_named".into(), json!(named));
+                    // A web page has no rules, so this allows everything;
+                    // one with stray rule lines is still obeyed.
                     Some(RobotsRules::parse(&body, &shared.token))
                 }
                 429 => None,
@@ -588,6 +585,28 @@ async fn visit(shared: &Shared, host: &str, ip: IpAddr, rec: &mut Map<String, Va
     analyze_home(home, rec)
 }
 
+/// What a real robots.txt says about AI crawlers.
+fn record_robots(body: &str, root: &Url, rec: &mut Map<String, Value>) {
+    let sig = robots_signals(body);
+    if sig.cf_managed {
+        rec.insert("cf_managed".into(), json!(true));
+    }
+    if !sig.content_signal.is_empty() {
+        rec.insert("content_signal".into(), json!(sig.content_signal));
+    }
+    if let Some(usage) = robots_content_usage(body, root) {
+        rec.insert("content_usage_robots".into(), json!(usage));
+    }
+    if !sig.licenses.is_empty() {
+        rec.insert("rsl_license".into(), json!(sig.licenses));
+    }
+    let verdicts = bot_verdicts(body, root);
+    let blocked: Vec<&str> = verdicts.iter().filter(|v| v.blocked).map(|v| v.bot).collect();
+    let named: Vec<&str> = verdicts.iter().filter(|v| v.named).map(|v| v.bot).collect();
+    rec.insert("bots_blocked".into(), json!(blocked));
+    rec.insert("bots_named".into(), json!(named));
+}
+
 /// Reduce the homepage response to fields and an outcome; the body is
 /// dropped when this returns.
 fn analyze_home(home: Fetched, rec: &mut Map<String, Value>) -> String {
@@ -605,6 +624,9 @@ fn analyze_home(home: Fetched, rec: &mut Map<String, Value>) -> String {
     }
     if let Some(s) = server {
         rec.insert("server".into(), json!(s));
+    }
+    if let Some(usage) = header_content_usage(&home.headers) {
+        rec.insert("content_usage_header".into(), json!(usage));
     }
     rec.insert("raw_bytes".into(), json!(home.body.len()));
     if home.truncated {

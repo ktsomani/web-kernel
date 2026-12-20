@@ -92,7 +92,8 @@ fn respond(site: Site, method: &str, path: &str) -> (u16, Vec<(&'static str, &'s
             200,
             vec![("content-type", "text/plain")],
             "# BEGIN Cloudflare Managed content\nUser-agent: *\n\
-             Content-Signal: search=yes, ai-train=no, use=reference\nAllow: /\n\n\
+             Content-Signal: search=yes, ai-train=no, use=reference\nAllow: /\n\
+             Content-Usage: train-ai=n, search=y\n\n\
              User-agent: GPTBot\nDisallow: /\n# END Cloudflare Managed Content\n\
              License: https://example.com/rsl.xml\n"
                 .into(),
@@ -104,7 +105,7 @@ fn respond(site: Site, method: &str, path: &str) -> (u16, Vec<(&'static str, &'s
         ),
         // A redirect to the homepage is not an llms.txt.
         (Site::Parked(..), "/llms.txt") => (301, vec![("location", "/")], String::new()),
-        (Site::Open, "/") => (200, vec![("content-type", "text/html"), ("server", "nginx/1.25"), ("cf-ray", "1-SIN")], ARTICLE.into()),
+        (Site::Open, "/") => (200, vec![("content-type", "text/html"), ("server", "nginx/1.25"), ("cf-ray", "1-SIN"), ("content-usage", "train-ai=n")], ARTICLE.into()),
         (Site::Closed, "/robots.txt") => (200, vec![], "User-agent: *\nDisallow: /\n".into()),
         (Site::Paywall, "/") => (402, vec![("crawler-price", "USD 0.01")], "Payment required".into()),
         (Site::Throttled, "/") => (429, vec![("retry-after", "1")], "slow down".into()),
@@ -250,6 +251,14 @@ async fn end_to_end_census_resume_and_report() {
     assert_eq!(open["content_signal"]["ai-train"], "no");
     assert_eq!(open["content_signal"]["use"], "reference");
     assert_eq!(open["cf_managed"], true);
+    assert_eq!(open["content_usage_robots"], json!({"train-ai": false, "search": true}));
+    assert_eq!(open["content_usage_header"], json!({"train-ai": false}));
+    assert_eq!(open["robots_soft_404"], false);
+    // Rank 9 answers /robots.txt with its HTML error page.
+    let soft = by_rank(9);
+    assert_eq!(soft["robots_soft_404"], true);
+    assert!(soft.get("bots_blocked").is_none());
+    assert_eq!(soft["home_status"], 200, "a soft 404 forbids nothing");
     assert_eq!(open["rsl_license"][0], "https://example.com/rsl.xml");
     assert!(open["bots_blocked"].as_array().unwrap().contains(&json!("GPTBot")));
     assert_eq!(open["llms_txt"], true);
@@ -296,6 +305,10 @@ async fn end_to_end_census_resume_and_report() {
     assert_eq!(summary["near_duplicates"]["clusters_size_3_plus"], 1);
     assert_eq!(summary["near_duplicates"]["domains_in_clusters_size_3_plus"], 3);
     assert_eq!(summary["prompt_injection"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["robots_txt"]["robots_soft_404"], 1);
+    assert_eq!(summary["robots_txt"]["files"], 2);
+    assert_eq!(summary["ai_blocking"]["selective_cloudflare_managed"], 1);
+    assert_eq!(summary["adoption"]["content_usage"]["header"], 1);
     assert_eq!(summary["adoption"]["content_signal"], 1);
     assert_eq!(summary["adoption"]["content_signal_with_use"], 1);
     assert_eq!(summary["adoption"]["http_402"]["crawler-price"], 1);
