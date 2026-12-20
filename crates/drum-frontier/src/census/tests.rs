@@ -68,7 +68,8 @@ struct Hit {
 const ARTICLE: &str = "<html><head><title>City news</title></head><body><article>\
     <h1>Council approves transit budget</h1><p>The committee approved the new transit \
     budget on Tuesday, adding bus routes to the northern suburbs and extending light rail \
-    service hours on weekends after months of public hearings and debate.</p></article>\
+    service hours on weekends after months of public hearings and debate. Riders can comment \
+    on the draft timetable until the end of March.</p></article>\
     </body></html>";
 
 fn parked(domain: &str, date: &str) -> String {

@@ -187,7 +187,8 @@ pub fn classify_as(
     };
 
     let mut reasons = Vec::new();
-    if status == 200 {
+    // Any 2xx: AWS WAF and some Anubis setups send their challenge as 202.
+    if (200..300).contains(&status) {
         if header("cf-mitigated").is_some_and(|v| v.contains("challenge")) {
             reasons.push("header cf-mitigated: challenge");
         }
@@ -289,6 +290,11 @@ const WALL_WIDGETS: &[(&str, &str)] = &[
     ("hcaptcha.com", "hCaptcha widget"),
     ("_incapsula_resource", "Imperva/Incapsula"),
     ("awswaf", "AWS WAF challenge"),
+    ("/_fs-ch-", "Fastly client challenge"),
+    ("__js_p_", "JavaScript cookie challenge (__js_p_)"),
+    ("lsrecaptcha-form", "LiteSpeed reCAPTCHA"),
+    // On longer pages this is ordinary form wording.
+    ("you are not a robot", "\"you are not a robot\""),
 ];
 
 const WALL_PHRASES: &[(&str, &str)] = &[
@@ -299,6 +305,16 @@ const WALL_PHRASES: &[(&str, &str)] = &[
         "enable javascript and cookies to continue",
         "\"enable JavaScript and cookies\"",
     ),
+    ("checking your browser", "\"checking your browser\""),
+    (
+        "your browser is being verified",
+        "\"your browser is being verified\"",
+    ),
+    (
+        "the requested url was rejected",
+        "\"the requested URL was rejected\" (WAF)",
+    ),
+    ("/.within.website/x/", "Anubis proof-of-work challenge"),
 ];
 
 const WALL_TITLES: &[&str] = &[
@@ -308,6 +324,10 @@ const WALL_TITLES: &[&str] = &[
     "security check",
     "are you a robot",
     "captcha",
+    "client challenge",
+    "bot verification",
+    "request rejected",
+    "making sure you're not a bot",
 ];
 
 const JS_MARKERS: &[(&str, &str)] = &[
@@ -731,6 +751,43 @@ mod tests {
         assert!(e.links.is_empty());
         assert_eq!(extract("<div unterminated").text, "");
         assert_eq!(extract("").text, "");
+    }
+}
+
+#[cfg(test)]
+mod wall_tests {
+    use super::*;
+
+    fn class(html: &str) -> PageClass {
+        classify(200, &[], html).class
+    }
+
+    /// Trimmed copies of walls the 100K census counted as content.
+    #[test]
+    fn walls_served_as_200() {
+        for html in [
+            r#"<html><head><link href="/_fs-ch-1T1wmsGaOgGaSxcX/assets/styles.css" rel="stylesheet"><title>Client Challenge</title></head><body><div id="loading-error">A required part of this site couldn’t load. This may be due to a browser extension, network issues, or browser settings.</div></body></html>"#,
+            r#"<html><body><div class="gorizontal-vertikal"><img src="data:image/gif;base64,R0"></div><script>var code = get_param("__js_p_", "int", 0);</script></body></html>"#,
+            r#"<html><head><title>Bot Verification</title></head><body><h3>Verifying that you are not a robot...</h3><form id="lsrecaptcha-form" method="POST"></form></body></html>"#,
+            "<html><head><title>Request Rejected</title></head><body>The requested URL was rejected. Please consult with your administrator.<br>Your support ID is 6c27</body></html>",
+            "<html><body><h1>Security Check</h1><p>Your browser is being verified</p></body></html>",
+            "<html><body><p>Checking your browser</p><p>Verifying your connection.</p></body></html>",
+            "<html><head><title>Making sure you&#39;re not a bot!</title></head><body><p>Loading...</p></body></html>",
+        ] {
+            assert_eq!(class(html), PageClass::SoftBlocked, "{html}");
+            assert_eq!(classify(202, &[], html).class, PageClass::SoftBlocked, "202: {html}");
+        }
+    }
+
+    #[test]
+    fn the_same_words_on_real_pages_are_content() {
+        let filler = "Our guide explains the options in plain language. ";
+        // A contact form asking for a tick, on a page with real text.
+        let form = format!("<p>{}</p><label>Confirm that you are not a robot</label>", filler.repeat(8));
+        assert_eq!(class(&form), PageClass::OkHtml);
+        // An article about these walls.
+        let article = format!("<p>Sites say \"checking your browser\" first. {}</p>", filler.repeat(40));
+        assert_eq!(class(&article), PageClass::OkHtml);
     }
 }
 

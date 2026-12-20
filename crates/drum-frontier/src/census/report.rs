@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::signals::BOTS;
+use super::signals::{BOTS, SHELL_MAX_TEXT_BYTES};
 use super::TRANSPORT_ERRORS;
 use crate::shingle::{lsh_clusters, sketch_from_hex, Sketch};
 
@@ -104,7 +104,10 @@ impl Acc {
         self.records += 1;
         let s = |k: &str| v.get(k).and_then(Value::as_str);
         let n = |k: &str| v.get(k).and_then(Value::as_u64);
-        let outcome = s("outcome").unwrap_or("unknown");
+        // Results written before the `thin` class existed called these `ok`.
+        let thin = s("page_class") == Some("ok")
+            && n("text_bytes").is_some_and(|b| b < SHELL_MAX_TEXT_BYTES as u64);
+        let outcome = if thin { "thin" } else { s("outcome").unwrap_or("unknown") };
         bump(&mut self.outcomes, outcome);
         if let Some(h) = n("home_status") {
             bump(&mut self.home_status, status_bucket(h));
@@ -172,7 +175,7 @@ impl Acc {
             bump(&mut self.pay402, p);
         }
         if let Some(c) = s("page_class") {
-            bump(&mut self.page_class, c);
+            bump(&mut self.page_class, if thin { "thin" } else { c });
         }
         if n("home_status").is_some() {
             bump(&mut self.cdn, s("cdn").unwrap_or("none / unknown"));
@@ -599,6 +602,7 @@ fn markdown(
             vec!["soft: `200` empty JS shell (>20 KB HTML, <250 B text)".into(), pc("js_shell").to_string()],
             vec!["`200` needing JS (SPA markers, little text)".into(), pc("needs_js").to_string()],
             vec!["`200` cut at 512 KiB before any text (undecided)".into(), pc("truncated").to_string()],
+            vec!["`200` near-empty (<250 B text: blank, \"OK\", script-only redirect)".into(), pc("thin").to_string()],
             vec!["`200` real content".into(), pc("ok").to_string()],
         ],
     );
@@ -710,6 +714,16 @@ fn markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_results_get_the_thin_class() {
+        let mut acc = Acc::new();
+        for text in [0, 249, 250, 9_000] {
+            acc.add(&json!({"domain": "a.com", "outcome": "ok", "page_class": "ok", "home_status": 200, "text_bytes": text}));
+        }
+        assert_eq!((acc.outcomes["thin"], acc.outcomes["ok"]), (2, 2));
+        assert_eq!((acc.page_class["thin"], acc.page_class["ok"]), (2, 2));
+    }
 
     #[test]
     fn flags_isp_block_ips_and_collapses_equal_tiers() {

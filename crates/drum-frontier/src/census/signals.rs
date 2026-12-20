@@ -26,7 +26,8 @@ pub const BOTS: &[&str] = &[
 ];
 
 /// Raw HTML over this with visible text under [`SHELL_MAX_TEXT_BYTES`] is
-/// an empty JS hydration shell.
+/// an empty JS hydration shell. Any other page under that much text is
+/// `thin`: blank bodies, "OK", "It works", script-only redirects.
 pub const SHELL_MIN_HTML_BYTES: usize = 20_000;
 pub const SHELL_MAX_TEXT_BYTES: usize = 250;
 
@@ -180,7 +181,8 @@ pub fn classify_402(headers: &[(String, String)], body: &str) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageVerdict {
     /// `ok`, `challenge` (bot wall / captcha served as 200), `js_shell`
-    /// (big HTML, no text) or `needs_js` (SPA markers, little text).
+    /// (big HTML, no text), `needs_js` (SPA markers, little text) or `thin`
+    /// (next to no text, for no reason we recognise).
     pub class: &'static str,
     pub reasons: Vec<&'static str>,
     pub title: Option<String>,
@@ -203,6 +205,7 @@ pub fn page_verdict(status: u16, headers: &[(String, String)], html: &str) -> Pa
             "js_shell"
         }
         PageClass::NeedsJs => "needs_js",
+        _ if text.len() < SHELL_MAX_TEXT_BYTES => "thin",
         _ => "ok",
     };
     PageVerdict {
@@ -631,6 +634,20 @@ Sitemap: https://example.com/sitemap.xml
         let v = page_verdict(200, &[], &article);
         assert_eq!(v.class, "ok");
         assert!(v.text.contains("Real words here."));
+    }
+
+    #[test]
+    fn near_empty_pages_are_not_content() {
+        for html in [
+            "",
+            "OK",
+            "<html><body><h1>It works</h1></body></html>",
+            r#"<html><head><script>window.onload=function(){window.location.href="/lander"}</script></head></html>"#,
+        ] {
+            assert_eq!(page_verdict(200, &[], html).class, "thin", "{html}");
+        }
+        let enough = format!("<p>{}</p>", "x".repeat(SHELL_MAX_TEXT_BYTES));
+        assert_eq!(page_verdict(200, &[], &enough).class, "ok");
     }
 
     #[test]
