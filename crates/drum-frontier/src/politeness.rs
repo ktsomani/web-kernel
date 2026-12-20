@@ -122,8 +122,8 @@ pub struct DnsCache {
 /// Resolver health over the last [`HEALTH_WINDOW`] upstream answers. When
 /// at least [`DEGRADED_BAD_SHARE`] of them failed (NXDOMAIN, timeout,
 /// error) the resolver itself is presumed broken: a home ISP resolver that
-/// rate-limits answers NXDOMAIN for everything, which once turned 26K real
-/// domains into "no such host" in 15 s. Normal Tranco traffic fails 15-30%
+/// rate-limits answers NXDOMAIN for everything, which once wrote about
+/// 21,800 false "no such host" records in 15 s. Normal Tranco traffic fails 15-30%
 /// (infrastructure names without an apex record).
 struct Health {
     window: VecDeque<bool>,
