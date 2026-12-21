@@ -11,7 +11,7 @@
 |---|---|---|
 | Purpose | one bounded crawl; one visit per domain | many hops, many runs, recrawls |
 | URLs seen | DRUM: sorted disk buckets, merged in batches | Bloom filter over an LSM store ([fjall](https://github.com/fjall-rs/fjall)) |
-| Frontier | one scheduler in memory | Mercator: four priority tiers on disk, up to 1,024 per-host queues in memory |
+| Frontier | one scheduler in memory | Mercator: four priority tiers on disk, per-host queues in memory, 200 at a time |
 | After a crash | the census skips finished domains | URL leases and an output outbox: every page is written exactly once |
 | Traps | URL shape rules; 50 pages per domain, 25 more per linking domain | stricter rules; 100 pages, 25 more per linking domain, but only while few pages are near-duplicates |
 | Priority | URL shape and depth, hosts seen least first | OPIC cash, seeds and sitemaps first |
@@ -91,7 +91,7 @@ cargo run --release -p drum-frontier --features deep -- crawl --state-dir farm-s
 | peak open sockets | 502 | 500 | 500 |
 | peak `TIME_WAIT` | 1,181 | 1,523 | 678 |
 
-> i7-1355U laptop, 8 GB RAM (about 1.5 GB free), on mains power, Windows 11, 21 December 2026, commit `705a0f9`. 256 requests in flight, 100 ms between requests to a host (1 s, the live minimum, would measure waiting).
+> i7-1355U laptop, 8 GB RAM (about 1.5 GB free), on mains power, Windows 11, 21 December 2026, commit `705a0f9`. 256 requests in flight, 1,024 active hosts, 100 ms between requests to a host (1 s, the live minimum, would measure waiting).
 
 - **Rendering is not free.** Total time hides that, because each run ends with a minute of tarpits timing out. 95% of pages were in after 29 s with rendering against 21 s without (means of three runs each): the crawler and Chromium share twelve threads. In an earlier run on battery with less free memory it was 46 s against 24 s, and Chromium alone took up to 1.5 GB. On the live web, where the network sets the pace, this matters far less.
 - **Budgets do the work, not URL rules.** The farm's endless sites mostly use URLs that look harmless. Links from other sites raise a budget, up to 10 times; nothing on the farm links to its traps. A ring of trap sites linking to each other would earn more than 50 pages each, though never without limit.
@@ -100,27 +100,26 @@ cargo run --release -p drum-frontier --features deep -- crawl --state-dir farm-s
 
 ## v2 on the live web: 25,000 pages
 
-Seeds: the first 500 domains of Tranco list `YZQXG`. DNS over HTTPS, Parquet output, 128 requests in flight, at least 1 s between requests to a host, 100 pages per domain to start with, rendering off. One run on the same laptop, on battery, over a home connection, 21 December 2026, commit `78e1fa8`. Full report: [benchmarks/results/live.md](benchmarks/results/live.md).
+Seeds: the first 500 domains of Tranco list `YZQXG`. DNS over HTTPS, Parquet output, 128 requests in flight, at least 1 s between requests to a host, 100 pages per domain to start with, rendering off. The same laptop, on battery, over a home connection, 21 December 2026; one run each, so expect some noise. Full report of the second: [benchmarks/results/live.md](benchmarks/results/live.md).
 
-| | |
-|---|---|
-| Page requests | 25,000 in 715 s (35.0/s; 68.5/s in the busiest 10 s) |
-| Pages written | 24,046, no URL twice; the other requests were retries |
-| Answered 200 | 19,093, from 2,312 hosts contacted |
-| Requests to one host within one second | at most 1 |
-| Peak memory | 398 MB resident, 387 MB private |
-| Peak open sockets / `TIME_WAIT` | 559 / 4,104 |
-| Parquet | 56.6 MB, 3.04 times smaller than uncompressed |
+| | 1,024 active hosts, idle 3 s (`78e1fa8`) | 200 active hosts, idle 15 s (`6b57829`, now the default) |
+|---|---|---|
+| 25,000 page requests in | 715 s (35.0/s) | 415 s (60.2/s) |
+| Requests without a new TLS handshake | 3.1% | 89.0% |
+| Peak `TIME_WAIT` / open sockets | 4,104 / 559 | 482 / 392 |
+| Whole request p50 / p95 / p99 | 1,637 / 7,295 / 15,008 ms | 599 / 4,330 / 15,008 ms |
+| First byte p50 / p95 / p99 | 648 / 2,527 / 6,582 ms | 464 / 1,757 / 5,030 ms |
+| TLS handshake p50 / p95 / p99, new connections only | 308 / 1,613 / 3,740 ms | 174 / 1,073 / 2,189 ms |
+| DNS p50 / p95 / p99, **cache misses only** | 397 / 1,685 / 3,883 ms | 261 / 1,852 / 3,076 ms |
+| Pages written, all different | 24,046 | 24,456 |
+| Hosts | 2,312 | 828 |
+| Peak memory, resident / private | 398 / 387 MB | 327 / 332 MB |
+| Parquet compression | 3.04x | 3.23x |
 
-| ms | p50 | p95 | p99 |
-|---|---|---|---|
-| DNS (uncached) | 397 | 1,685 | 3,883 |
-| TLS handshake | 308 | 1,613 | 3,740 |
-| First byte | 648 | 2,527 | 6,582 |
-| Whole request | 1,637 | 7,295 | 15,008 |
-
-- **The network and politeness set the pace, not the crawler.** The same binary fetches over 2,000 pages/s from the trap farm.
-- **Few connections are reused.** There were 29,355 TLS handshakes for 30,300 timed requests: with 1,024 hosts taking turns, a host usually comes round again after its idle connection has been closed (3 s). Keeping connections longer would save handshakes and cost sockets.
+- **Fewer hosts at a time is faster.** With 1,024 hosts taking turns, a host came round about every 30 s, after its connection had been closed, and nearly every request paid for a new handshake. The price is breadth: a third as many hosts in the same number of pages. `--active-hosts 1024` brings it back.
+- **Slow DNS is not a broken cache.** In the second run 94.6% of requests found their address in the cache, in well under a millisecond; the DNS row is about the rest. A query to Cloudflare or Quad9 takes 100 to 200 ms from here with the line idle, and more while a crawl fills it. Waiting for one of the 64 lookup slots took 0 ms at the median and 447 ms at p95. About a third of the lookups were for records that had expired.
+- **Going faster needed better manners.** A first run with 200 hosts took 339 s, but drew 2,309 answers of `403`: sites of one hoster served us, then shut us out, and the crawler kept asking. It now gives up a host after five refusals in a row and slows down for the rest of its network. With that: 180.
+- **That run also wrote one page twice.** A link to `https://info@example.com/` and the plain address counted as two pages. The benchmark's check caught it; both spellings are now one.
 
 Reproduce with `benchmarks/run_v2_bench.ps1 -Benchmark B -Tranco tranco.csv`.
 
@@ -296,7 +295,7 @@ cargo run --release -p drum-frontier --features deep -- crawl \
 
 How it is built (`src/frontier/`, `src/deep.rs`):
 
-- **Mercator two-level frontier.** Four priority tiers in an embedded [fjall](https://github.com/fjall-rs/fjall) LSM store (LZ4): seeds and sitemap URLs, high-OPIC and cross-domain links, shallow same-host links, deep links. In memory, at most 1,024 hosts are active, each with one FIFO of prefix-compressed `/path?query` bytes (the host is stored once), ordered by a min-heap on the time the host may next be asked. An empty host queue refills from its tiers by weight (8:4:2:1).
+- **Mercator two-level frontier.** Four priority tiers in an embedded [fjall](https://github.com/fjall-rs/fjall) LSM store (LZ4): seeds and sitemap URLs, high-OPIC and cross-domain links, shallow same-host links, deep links. In memory, at most 200 hosts (`--active-hosts`) are active, each with one FIFO of prefix-compressed `/path?query` bytes (the host is stored once), ordered by a min-heap on the time the host may next be asked. An empty host queue refills from its tiers by weight (8:4:2:1).
 - **Leases.** Popping a URL writes a lease in the same atomic batch. Leases left by a stopped or crashed process go back to the queue on start without costing the URL a try. A lease older than 120 s is taken back during a run.
 - **Exactly once.** Each output record is saved in the same atomic batch as the step that made it, and kept until a file holding it is on disk (see Output below). Tests kill the crawl process 5 times with JSON lines and 4 times with Parquet and WARC; every page is written exactly once.
 - **Dedup and traps.** Canonical URLs (lowercase host, no fragment, no `utm_*`/`fbclid`/`gclid`/`ref`, sorted query) are checked against a Bloom filter (16 MiB for 10M URLs), then the seen-set on disk. `<link rel="canonical">` to an already-fetched page on the same domain stops link-following. Rejected before queueing: over 512 bytes, over 12 path segments, over 6 query parameters, binary extensions, repeating segments (`/a/b/a/b/`), calendar paths (`/cal/2026/01/02/`).
@@ -347,7 +346,7 @@ duckdb -c "select render_tier, count(*), sum(js_rescued::int) from 'crawl-state/
 | Time to first byte | 260 ms | 1,431 ms | 3,647 ms |
 | Whole request | 641 ms | 3,301 ms | 6,271 ms |
 
-Rendering was rare: 13 attempts among 582 HTML pages. 12 rendered, 6 of them with at least 250 characters of text that plain HTTP had not shown (Auth0 Marketplace, scoop.sh, a NASA image page), at a median of 7.4 s each. The telemetry also showed up to 692 open sockets for 64 running requests. Connections idled for 10 s while hosts mostly came back later than that, so the idle time is now 3 s.
+Rendering was rare: 13 attempts among 582 HTML pages. 12 rendered, 6 of them with at least 250 characters of text that plain HTTP had not shown (Auth0 Marketplace, scoop.sh, a NASA image page), at a median of 7.4 s each. The telemetry also showed up to 692 open sockets for 64 running requests. Connections idled for 10 s while hosts mostly came back later than that. Shorter idle times cut the sockets; fewer active hosts (see the 25,000-page run) then made the connections useful.
 
 Tests (`deep/tests.rs`, `frontier/tests.rs`) run against local servers: multi-hop discovery and depth limit, strict per-host spacing, the budget cap on an endless site, trap rejection, gzip sitemap indexes with CDATA, `304` recrawl, Retry-After, canonical duplicates, bot walls, unreachable robots.txt, the network outage, Ctrl+C draining, `--max-pages` as a pause, lease recovery after a stop, and 25 simulated crashes plus 5 real process kills with nothing lost or repeated.
 
@@ -438,7 +437,7 @@ An end-to-end test runs the census against nine local fixture sites. It checks r
 ## Reproduce
 
 ```sh
-# Rust: 315 tests with all features (4 need Chrome or Chromium and skip without it); 82 in the default build
+# Rust: 317 tests with all features (4 need Chrome or Chromium and skip without it); 82 in the default build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings

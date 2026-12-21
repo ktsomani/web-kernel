@@ -93,7 +93,7 @@ $free = [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory
 $battery = Get-CimInstance Win32_Battery | Select-Object -First 1
 $power = if ($battery -and $battery.BatteryStatus -eq 1) { 'on battery' } else { 'on mains power' }
 $commit = (git -C $root rev-parse --short HEAD)
-if (git -C $root status --porcelain --untracked-files=no) { $commit += ' with local changes' }
+if (git -C $root status --porcelain --untracked-files=no -- . ':!benchmarks/results') { $commit += ' with local changes' }
 $machine = "$cpu, $ram GB RAM ($free MB free at the start), Windows, $power; $(Get-Date -Format 'yyyy-MM-dd'), commit $commit."
 
 Write-Host 'Building...'
