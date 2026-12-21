@@ -8,8 +8,8 @@
 //!                        [--dir PATH] [--keep]      (needs --features bench-cc)
 //! ```
 
-// Off with `--no-default-features`, to compare against the system allocator
-// (README, "Milestone 1 benchmark").
+// Off by default: it held more memory than the system allocator and was no
+// faster (README, "v2 on a hostile web").
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

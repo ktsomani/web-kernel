@@ -700,16 +700,20 @@ async fn an_outage_pauses_the_crawl_without_blaming_sites() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_lets_running_requests_finish() {
-    let site = Server::start("127.0.0.1", |path, _| {
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let ask = Arc::clone(&asked);
+    let site = Server::start("127.0.0.1", move |path, _| {
         let mut r = html(page(path, &["/next"]));
-        r.wait = Duration::from_millis(if path == "/" { 600 } else { 0 });
+        if path == "/" {
+            ask.notify_one();
+            r.wait = Duration::from_millis(600);
+        }
         r
     })
     .await;
     let dir = Dir::new();
-    let stop = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-    };
+    // Stop once the page is on its way.
+    let stop = asked.notified();
     let s = crawl(dir.config(&[format!("{}/", site.base)]), stop)
         .await
         .unwrap();

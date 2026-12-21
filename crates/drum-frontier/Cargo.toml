@@ -6,9 +6,10 @@ license.workspace = true
 description = "Crawl frontier primitives: URL canonicalization, politeness keys, and dedup hashing."
 
 [features]
-default = ["mimalloc"]
-# mimalloc as the binary's global allocator. Build with
-# `--no-default-features` to compare against the system allocator.
+default = []
+# mimalloc as the binary's global allocator, for comparison. On Windows it
+# held about twice the system allocator's memory in v2 crawls, and was no
+# faster.
 mimalloc = ["dep:mimalloc"]
 # `drum-frontier bench-cc`: DRUM vs SQLite on Common Crawl CDX files. Off by
 # default so the library itself never pulls in a database or gzip crate.

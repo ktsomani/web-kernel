@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 url = "2.5"
 psl = "2"
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
-# Global allocator of the binary (default feature `mimalloc`):
+# Global allocator of the binary (feature `mimalloc`, off by default):
 mimalloc = { version = "0.1.52", default-features = false }
 # Benchmark-only (feature `bench-cc` of drum-frontier):
 flate2 = "1.1"
