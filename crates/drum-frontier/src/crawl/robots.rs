@@ -317,7 +317,7 @@ fn agent_matches(agent: &str, token: &str) -> bool {
 
 /// Percent-encode non-ASCII bytes and normalise existing escapes to upper
 /// case, the form `url` serialises paths in.
-fn encode_pattern(p: &str) -> String {
+pub(crate) fn encode_pattern(p: &str) -> String {
     let mut out = String::with_capacity(p.len());
     let bytes = p.as_bytes();
     let mut i = 0;
@@ -345,7 +345,7 @@ fn encode_pattern(p: &str) -> String {
 
 /// `*` matches any run of characters; a final `$` anchors the end.
 /// Otherwise a pattern is a prefix match.
-fn pattern_matches(pattern: &str, target: &str) -> bool {
+pub(crate) fn pattern_matches(pattern: &str, target: &str) -> bool {
     let (pattern, anchored) = match pattern.strip_suffix('$') {
         Some(p) => (p, true),
         None => (pattern, false),

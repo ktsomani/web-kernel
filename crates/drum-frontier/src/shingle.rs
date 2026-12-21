@@ -14,6 +14,7 @@
 //! counters and ids do not make two copies of one template look different;
 //! it keeps letters only, so punctuation never forms shingles.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use xxhash_rust::xxh3::{xxh3_128, xxh3_64};
@@ -101,11 +102,20 @@ pub fn strip_tags(html: &str) -> String {
 /// tag-stripped `html` when the text has under [`MIN_TEXT_WORDS`] words.
 /// `None` if neither has a single word.
 pub fn fingerprint_page(visible_text: &str, html: &str) -> Option<Fingerprint> {
+    fingerprint_with(visible_text, || Cow::Owned(strip_tags(html)))
+}
+
+/// [`fingerprint_page`] for a body whose tags are already stripped.
+pub fn fingerprint_stripped(visible_text: &str, stripped: &str) -> Option<Fingerprint> {
+    fingerprint_with(visible_text, || Cow::Borrowed(stripped))
+}
+
+fn fingerprint_with<'a>(visible_text: &str, stripped: impl FnOnce() -> Cow<'a, str>) -> Option<Fingerprint> {
     let norm = normalize_text(visible_text);
     if norm.split(' ').filter(|w| !w.is_empty()).count() >= MIN_TEXT_WORDS {
         return fingerprint_normalized(&norm, false);
     }
-    let fallback = normalize_text(&strip_tags(html));
+    let fallback = normalize_text(&stripped());
     if fallback.is_empty() {
         return fingerprint_normalized(&norm, false);
     }

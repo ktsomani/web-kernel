@@ -6,23 +6,53 @@ license.workspace = true
 description = "Crawl frontier primitives: URL canonicalization, politeness keys, and dedup hashing."
 
 [features]
+default = []
+# mimalloc as the binary's global allocator, for comparison. On Windows it
+# held about twice the system allocator's memory in v2 crawls, and was no
+# faster.
+mimalloc = ["dep:mimalloc"]
 # `drum-frontier bench-cc`: DRUM vs SQLite on Common Crawl CDX files. Off by
 # default so the library itself never pulls in a database or gzip crate.
 bench-cc = ["dep:flate2", "dep:rusqlite"]
 # `crawl` module and `drum-frontier crawl`: async, polite fetching with
 # robots.txt, per-domain budgets, conditional GETs and RFC 9421 signing.
-crawl = ["dep:tokio", "dep:reqwest", "dep:ed25519-dalek", "dep:sha2", "dep:base64"]
+crawl = ["dep:tokio", "dep:reqwest", "dep:ed25519-dalek", "dep:sha2", "dep:base64", "dep:lol_html", "dep:aho-corasick"]
 # `drum-frontier census` / `census-report`: one polite pass over a Tranco
 # list (robots.txt AI directives, blocks, 402s, near-duplicate clusters).
-census = ["crawl", "dep:serde_json"]
+census = ["crawl", "dep:serde_json", "dep:hickory-resolver"]
+# `drum-frontier crawl --state-dir`: multi-hop crawl over a disk-backed
+# Mercator frontier, resumable after a crash.
+# With an own timed HTTP client, a Parquet/WARC writer and an optional
+# headless-Chromium tier.
+deep = ["census", "tokio/signal", "tokio/process", "dep:fjall", "dep:flate2", "dep:hdrhistogram", "dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:tokio-tungstenite", "dep:tower-service", "dep:futures-util", "dep:hyper", "dep:hyper-util", "hyper-util/client-legacy", "hyper-util/http1", "dep:http-body-util", "dep:tokio-rustls", "dep:rustls-platform-verifier"]
 # `drum-frontier serve`: the Live Inspector HTTP API (SSE), with SSRF guard
 # and rate limits. Includes `crawl`.
 serve = ["crawl", "tokio/process", "tokio/fs", "dep:axum", "dep:tokio-stream", "dep:serde_json", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-rustls", "dep:rustls-platform-verifier"]
+
+[[example]]
+name = "trap_farm"
+required-features = ["deep"]
+
+[[example]]
+name = "bench_report"
+required-features = ["deep"]
 
 [dependencies]
 url.workspace = true
 psl.workspace = true
 xxhash-rust.workspace = true
+mimalloc = { workspace = true, optional = true }
+fjall = { workspace = true, optional = true }
+hdrhistogram = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tower-service = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+lol_html = { workspace = true, optional = true }
+aho-corasick = { workspace = true, optional = true }
+hickory-resolver = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

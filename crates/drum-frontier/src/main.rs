@@ -8,6 +8,12 @@
 //!                        [--dir PATH] [--keep]      (needs --features bench-cc)
 //! ```
 
+// Off by default: it held more memory than the system allocator and was no
+// faster (README, "v2 on a hostile web").
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +29,8 @@ mod bench_cc;
 mod census_cli;
 #[cfg(feature = "crawl")]
 mod crawl_cli;
+#[cfg(feature = "deep")]
+mod deep_cli;
 #[cfg(feature = "serve")]
 mod serve_cli;
 mod sysmem;
@@ -36,6 +44,9 @@ commands:
   bench-synth   DRUM on synthetic URLs with a known duplicate share
   crawl         polite async crawl from seed URLs
                 (build with `--features crawl`)
+  crawl --state-dir DIR
+                deep crawl over a frontier on disk; stops and resumes
+                (build with `--features deep`)
   serve         Live Inspector API: stream one URL's crawl stages as SSE
                 (build with `--features serve`)
   bench-cc      DRUM vs SQLite on a Common Crawl CDX .gz file
@@ -82,6 +93,20 @@ fn main() -> ExitCode {
         Some("bench-cc") => bench_cc::main(&args[1..]),
         #[cfg(feature = "bench-cc")]
         Some(bench_cc::WORKER_COMMAND) => bench_cc::worker_main(&args[1..]),
+        // `--state-dir` selects the deep crawler; without it, `crawl` is
+        // the single-run one with its own options and output files.
+        Some("crawl") if args.iter().any(|a| a == "--state-dir") => {
+            #[cfg(feature = "deep")]
+            return deep_cli::main(&args[1..]);
+            #[cfg(not(feature = "deep"))]
+            {
+                eprintln!(
+                    "error: crawl --state-dir is not built in; rebuild with\n  \
+                     cargo run --release --features deep -- crawl --state-dir DIR URL"
+                );
+                ExitCode::from(2)
+            }
+        }
         #[cfg(feature = "crawl")]
         Some("crawl") => crawl_cli::main(&args[1..]),
         #[cfg(feature = "serve")]

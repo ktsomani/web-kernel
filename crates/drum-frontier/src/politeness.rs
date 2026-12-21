@@ -9,8 +9,8 @@
 //!   `503`, so 3,000 parked domains on one shared-hosting box, or one
 //!   anycast edge address, get a trickle rather than a burst.
 //!
-//! [`DnsCache`] resolves each name once, through the system resolver or
-//! public ones ([`upstream`]), and keeps positive and negative answers for a TTL in a bounded map, so a
+//! [`DnsCache`] resolves each name once, through public resolvers or the
+//! system's ([`upstream`]), and keeps positive and negative answers for a TTL in a bounded map, so a
 //! dead name is never asked twice. It is also the HTTP client's resolver
 //! ([`CachedResolver`]): every connection, redirect hops included, uses the
 //! cached answer and passes the SSRF guard ([`forbidden_ip`]) first.
@@ -27,7 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::net_guard::forbidden_ip;
-use upstream::Upstream;
+use upstream::{Reply, Upstream};
 
 // ---- DNS --------------------------------------------------------------------
 
@@ -87,10 +87,10 @@ struct DnsInner {
 
 /// Bounded positive + negative DNS cache over an [`Upstream`].
 pub struct DnsCache {
+    /// See [`made_up`](Self::made_up).
+    made_up: bool,
     inner: Mutex<DnsInner>,
     cap: usize,
-    positive_ttl: Duration,
-    negative_ttl: Duration,
     /// Per attempt, counted from when a resolver slot is free.
     timeout: Duration,
     /// Concurrent system lookups. getaddrinfo runs on blocking threads and
@@ -115,6 +115,8 @@ pub struct DnsCache {
     pub degraded_ms: AtomicU64,
     pub lookups: AtomicU64,
     pub hits: AtomicU64,
+    /// Lookups of names whose record had run out of time.
+    pub expired: AtomicU64,
     /// Second attempts after a timeout or resolver error.
     pub retries: AtomicU64,
 }
@@ -146,36 +148,35 @@ const DEGRADED_RETRIES: usize = 4;
 /// In re-check mode, probe the canaries after this many lookups.
 pub const RECHECK_PROBE_EVERY: u64 = 250;
 
-/// System lookups in flight at once.
+/// Lookups in flight at once.
 pub const MAX_CONCURRENT_LOOKUPS: usize = 64;
+/// Bounds on how long an answer is kept, whatever its record TTL says. The
+/// floor covers one domain's visit (robots.txt, llms.txt, homepage) even
+/// for CDN names with 20 s TTLs; the ceiling bounds how stale a wrong or
+/// moved address can get.
+pub const MIN_TTL: Duration = Duration::from_secs(60);
+pub const MAX_TTL: Duration = Duration::from_secs(3600);
+/// For answers without a TTL: the system resolver gives none, and a
+/// negative answer may lack an SOA record.
+pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
 /// How long a timeout or resolver error is remembered.
 pub const TRANSIENT_TTL: Duration = Duration::from_secs(30);
 
 impl DnsCache {
-    /// `cap` entries at most; the system resolver gives no TTLs, so fixed
-    /// ones are used. A census visits each name once, so five minutes
-    /// covers its robots/llms/homepage/redirect lookups. Only NXDOMAIN and
-    /// forbidden answers are cached for the long negative TTL; a timeout or
-    /// resolver error is cached for [`TRANSIENT_TTL`] and retried once first.
+    /// `cap` entries at most, over the system resolver until
+    /// [`with_upstream`](Self::with_upstream). Addresses and NXDOMAINs are
+    /// kept for their record's TTL within [`MIN_TTL`]..[`MAX_TTL`]; a
+    /// timeout or resolver error is retried once, then kept for
+    /// [`TRANSIENT_TTL`].
     pub fn new(cap: usize, timeout: Duration) -> DnsCache {
-        DnsCache::with_ttls(cap, timeout, Duration::from_secs(300), Duration::from_secs(600))
-    }
-
-    pub fn with_ttls(
-        cap: usize,
-        timeout: Duration,
-        positive_ttl: Duration,
-        negative_ttl: Duration,
-    ) -> DnsCache {
         DnsCache {
+            made_up: false,
             inner: Mutex::new(DnsInner {
                 map: HashMap::new(),
                 order: VecDeque::new(),
                 seq: 0,
             }),
             cap: cap.max(1),
-            positive_ttl,
-            negative_ttl,
             timeout,
             slots: Semaphore::new(MAX_CONCURRENT_LOOKUPS),
             upstream: Upstream::system(),
@@ -196,6 +197,7 @@ impl DnsCache {
             degraded_ms: AtomicU64::new(0),
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
             retries: AtomicU64::new(0),
         }
     }
@@ -203,6 +205,13 @@ impl DnsCache {
     /// Ask `upstream` instead of the system resolver.
     pub fn with_upstream(mut self, upstream: Upstream) -> DnsCache {
         self.upstream = upstream;
+        self
+    }
+
+    /// Test farm: answer every name with a loopback address of its own and
+    /// ask nobody. Per-address limits then still tell the sites apart.
+    pub fn made_up(mut self) -> DnsCache {
+        self.made_up = true;
         self
     }
 
@@ -246,7 +255,7 @@ impl DnsCache {
         let mut ok = 0;
         for n in &names {
             let _slot = self.slots.acquire().await.expect("never closed");
-            let answer = self.upstream.query(n, self.timeout).await;
+            let answer = self.upstream.query(n, self.timeout).await.result;
             ok += usize::from(answer.is_ok_and(|ips| !ips.is_empty()));
         }
         ok >= 2.min(names.len())
@@ -340,18 +349,24 @@ impl DnsCache {
         self.len() == 0
     }
 
+    /// Whether [`lookup`](Self::lookup) would answer without asking anyone.
+    pub fn is_cached(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.made_up || host.parse::<IpAddr>().is_ok() || self.cached(&host).is_some()
+    }
+
     fn cached(&self, host: &str) -> Option<Answer> {
         let inner = self.inner.lock().unwrap();
         let e = inner.map.get(host)?;
         (e.expires > Instant::now()).then(|| e.answer.clone())
     }
 
-    /// Store an answer (also used by tests to seed the cache).
-    pub fn insert(&self, host: &str, answer: Answer) {
+    /// Store an answer with its record TTL, if known (also used by tests
+    /// to seed the cache).
+    pub fn insert(&self, host: &str, answer: Answer, ttl: Option<Duration>) {
         let ttl = match &answer {
-            Ok(_) => self.positive_ttl,
             Err(DnsFailure::Timeout | DnsFailure::Error(_)) => TRANSIENT_TTL,
-            Err(_) => self.negative_ttl,
+            _ => ttl.unwrap_or(DEFAULT_TTL).clamp(MIN_TTL, MAX_TTL),
         };
         let mut inner = self.inner.lock().unwrap();
         inner.seq += 1;
@@ -380,29 +395,49 @@ impl DnsCache {
         }
     }
 
-    async fn resolve_once(&self, host: &str) -> Answer {
+    async fn resolve_once(&self, host: &str, waited: &mut Duration) -> (Answer, Option<Duration>) {
+        let start = Instant::now();
         let _slot = self.slots.acquire().await.expect("never closed");
-        usable(self.upstream.query(host, self.timeout).await?, self.allow_private)
+        *waited += start.elapsed();
+        let Reply { result, ttl } = self.upstream.query(host, self.timeout).await;
+        (result.and_then(|ips| usable(ips, self.allow_private)), ttl)
     }
 
     /// Resolve `host`: usable addresses, IPv4 first, or why there are none.
     pub async fn lookup(&self, host: &str) -> Answer {
+        self.lookup_timed(host).await.0
+    }
+
+    /// [`lookup`](Self::lookup), and how much of its time was spent waiting
+    /// for a free lookup slot or for a sick resolver to recover, before
+    /// anyone was asked.
+    pub async fn lookup_timed(&self, host: &str) -> (Answer, Duration) {
+        let mut waited = Duration::ZERO;
         let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if self.made_up {
+            let [a, b, c, ..] = xxh3_64(host.as_bytes()).to_le_bytes();
+            return (Ok(Arc::from([IpAddr::from([127, a, b, c | 1])])), waited);
+        }
         if let Some(a) = self.cached(&host) {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return a;
+            return (a, waited);
         }
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        let answer = match host.parse::<IpAddr>() {
-            Ok(ip) => usable(vec![ip], self.allow_private),
+        if self.inner.lock().unwrap().map.contains_key(&host) {
+            self.expired.fetch_add(1, Ordering::Relaxed);
+        }
+        let (answer, ttl) = match host.parse::<IpAddr>() {
+            Ok(ip) => (usable(vec![ip], self.allow_private), None),
             Err(_) => {
                 let mut attempt = 0;
                 loop {
+                    let start = Instant::now();
                     self.wait_healthy().await;
-                    let mut answer = self.resolve_once(&host).await;
+                    waited += start.elapsed();
+                    let (mut answer, mut ttl) = self.resolve_once(&host, &mut waited).await;
                     if matches!(answer, Err(DnsFailure::Timeout | DnsFailure::Error(_))) {
                         self.retries.fetch_add(1, Ordering::Relaxed);
-                        answer = self.resolve_once(&host).await;
+                        (answer, ttl) = self.resolve_once(&host, &mut waited).await;
                     }
                     let failed = matches!(
                         answer,
@@ -430,12 +465,12 @@ impl DnsCache {
                     if failed && self.is_degraded() && attempt < DEGRADED_RETRIES {
                         continue;
                     }
-                    break answer;
+                    break (answer, ttl);
                 }
             }
         };
-        self.insert(&host, answer.clone());
-        answer
+        self.insert(&host, answer.clone(), ttl);
+        (answer, waited)
     }
 }
 
@@ -852,11 +887,11 @@ mod tests {
     async fn recheck_pass_of_real_nxdomains_never_trips() {
         let good = std::net::Ipv4Addr::new(93, 184, 216, 34);
         let dns = upstream::tests::server(move |n| {
-            Some(if n.starts_with("ok") { (0, vec![good]) } else { (3, vec![]) })
+            Some(if n.starts_with("ok") { (0, vec![good], 300) } else { (3, vec![], 300) })
         })
         .await;
         let c = DnsCache::new(5_000, Duration::from_secs(2))
-            .with_upstream(Upstream::udp(vec![dns]))
+            .with_upstream(Upstream::udp(&[dns], Duration::from_secs(2)).unwrap())
             .with_probe(&[], Duration::from_millis(20));
         for i in 0..30 {
             assert!(c.lookup(&format!("ok{i}.test")).await.is_ok());
@@ -872,6 +907,70 @@ mod tests {
             .await
             .expect("the pass must not park itself");
         assert_eq!(c.degraded_events.load(Ordering::Relaxed), 0);
+    }
+
+    /// Answers live as long as their records say, within the clamp.
+    #[tokio::test]
+    async fn entries_expire_with_their_record_ttl() {
+        let ip = std::net::Ipv4Addr::new(93, 184, 216, 34);
+        let dns = upstream::tests::server(move |n| {
+            Some(match n {
+                "short.test" => (0, vec![ip], 5),
+                "normal.test" => (0, vec![ip], 900),
+                "long.test" => (0, vec![ip], 86_400),
+                "gone.test" => (3, vec![], 120),
+                _ => (2, vec![], 0),
+            })
+        })
+        .await;
+        let t = Duration::from_secs(2);
+        let c = DnsCache::new(100, t).with_upstream(Upstream::udp(&[dns], t).unwrap());
+        for (name, secs) in [
+            ("short.test", 60),
+            ("normal.test", 900),
+            ("long.test", 3600),
+            ("gone.test", 120),
+            ("broken.test", 30),
+        ] {
+            let _ = c.lookup(name).await;
+            let left = c.inner.lock().unwrap().map[name].expires - Instant::now();
+            let want = Duration::from_secs(secs);
+            assert!(left <= want && left > want - Duration::from_secs(2), "{name}: {left:?}");
+        }
+        // Within its TTL an answer comes from the cache; after it, from DNS.
+        let asked = || c.lookups.load(Ordering::Relaxed);
+        let before = asked();
+        assert!(c.lookup("normal.test").await.is_ok());
+        assert_eq!(asked(), before);
+        c.inner.lock().unwrap().map.get_mut("normal.test").unwrap().expires = Instant::now();
+        assert!(c.lookup("normal.test").await.is_ok());
+        assert_eq!(asked(), before + 1);
+        // No TTL known: the system resolver's answers.
+        c.insert("os.test", Ok(vec![IpAddr::from(ip)].into()), None);
+        let left = c.inner.lock().unwrap().map["os.test"].expires - Instant::now();
+        assert!(left > Duration::from_secs(298) && left <= DEFAULT_TTL);
+    }
+
+    /// Every address is checked, however it was obtained.
+    #[tokio::test]
+    async fn private_answers_from_public_dns_are_refused() {
+        use std::net::Ipv4Addr;
+        let dns = upstream::tests::server(|n| {
+            Some((
+                0,
+                match n {
+                    "rebind.test" => vec![Ipv4Addr::new(127, 0, 0, 1)],
+                    _ => vec![Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(93, 184, 216, 34)],
+                },
+                60,
+            ))
+        })
+        .await;
+        let t = Duration::from_secs(2);
+        let c = DnsCache::new(10, t).with_upstream(Upstream::udp(&[dns], t).unwrap());
+        assert_eq!(c.lookup("rebind.test").await, Err(DnsFailure::Forbidden("loopback")));
+        let mixed = c.lookup("mixed.test").await.unwrap();
+        assert_eq!(&*mixed, [IpAddr::from([93, 184, 216, 34])]);
     }
 
     #[tokio::test]
@@ -897,7 +996,7 @@ mod tests {
     async fn dns_cache_is_bounded_and_caches_negatives() {
         let c = DnsCache::new(3, Duration::from_secs(1));
         for i in 0..5 {
-            c.insert(&format!("h{i}.test"), Err(DnsFailure::NxDomain));
+            c.insert(&format!("h{i}.test"), Err(DnsFailure::NxDomain), None);
         }
         assert_eq!(c.len(), 3);
         // Oldest evicted, newest kept.

@@ -5,12 +5,27 @@
 /// Peak resident set size of this process, in bytes.
 #[cfg(windows)]
 pub fn peak_rss_bytes() -> Option<u64> {
-    win_counters().map(|(_, peak)| peak)
+    win_counters().map(|(_, peak, _)| peak)
 }
 
-/// (working set, peak working set) in bytes.
+/// The most memory this process ever had allocated, resident or not, in
+/// bytes. Windows takes resident pages away when memory is short, so there
+/// the peak resident size can fall well below this.
 #[cfg(windows)]
-fn win_counters() -> Option<(u64, u64)> {
+#[cfg_attr(not(feature = "deep"), allow(dead_code))]
+pub fn peak_private_bytes() -> Option<u64> {
+    win_counters().map(|(_, _, private)| private)
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(not(feature = "deep"), allow(dead_code))]
+pub fn peak_private_bytes() -> Option<u64> {
+    None
+}
+
+/// (working set, peak working set, peak private bytes).
+#[cfg(windows)]
+fn win_counters() -> Option<(u64, u64, u64)> {
     use std::ffi::c_void;
 
     // PROCESS_MEMORY_COUNTERS from psapi.h.
@@ -53,7 +68,11 @@ fn win_counters() -> Option<(u64, u64)> {
     // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
     // closing; `c` is a correctly sized, writable PROCESS_MEMORY_COUNTERS.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (ok != 0).then_some((c.working_set_size as u64, c.peak_working_set_size as u64))
+    (ok != 0).then_some((
+        c.working_set_size as u64,
+        c.peak_working_set_size as u64,
+        c.peak_pagefile_usage as u64,
+    ))
 }
 
 /// Peak resident set size of this process, in bytes (`VmHWM`).
@@ -102,7 +121,7 @@ pub fn peak_rss_bytes() -> Option<u64> {
 #[cfg(windows)]
 #[allow(dead_code)] // only `census` reads it
 pub fn current_rss_bytes() -> Option<u64> {
-    win_counters().map(|(current, _)| current)
+    win_counters().map(|(current, _, _)| current)
 }
 
 #[cfg(target_os = "linux")]

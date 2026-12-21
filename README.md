@@ -2,7 +2,143 @@
 
 [![CI](https://github.com/ktsomani/web-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ktsomani/web-kernel/actions/workflows/ci.yml)
 
-`web-kernel` is a single-node web crawler built around a zero-database Rust frontier, **`drum-frontier`**: IRLbot-style DRUM deduplication on disk, with 3 dependencies in its default build. It crawls politely (robots.txt, `noindex`, one request in flight per host, per-domain budgets, signed requests) and classifies every page. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP; pages behind bot walls are never rendered.
+`web-kernel` is a polite web crawler for one machine, written in Rust. It comes in two generations that share their parsing, robots.txt, signing and classification code:
+
+- **v1**: a single-run crawl on a hand-built deduplicator (DRUM), and a **census** that visited 100,000 domains once each in 24.5 minutes.
+- **v2**: a deep crawl that follows links for as long as you let it, survives being killed, and keeps its footing on a hostile web.
+
+| | v1 `crawl --out`, `census` | v2 `crawl --state-dir` |
+|---|---|---|
+| Purpose | one bounded crawl; one visit per domain | many hops, many runs, recrawls |
+| URLs seen | DRUM: sorted disk buckets, merged in batches | Bloom filter over an LSM store ([fjall](https://github.com/fjall-rs/fjall)) |
+| Frontier | one scheduler in memory | Mercator: four priority tiers on disk, per-host queues in memory, 200 at a time |
+| After a crash | the census skips finished domains | URL leases and an output outbox: every page is written exactly once |
+| Traps | URL shape rules; 50 pages per domain, 25 more per linking domain | stricter rules; 100 pages, 25 more per linking domain, but only while few pages are near-duplicates |
+| Priority | URL shape and depth, hosts seen least first | OPIC cash, seeds and sitemaps first |
+| JavaScript | list for `cdp-escalator` (TypeScript) | headless Chromium in the crawl, with a budget per domain |
+| Output | JSON lines | Zstd Parquet, WARC 1.1 or JSON lines |
+| Latency | not measured | p50 / p95 / p99 for DNS, TLS, first byte, total |
+
+Both obey robots.txt (RFC 9309) and `noindex`, send one request at a time to a host, can sign requests (Web Bot Auth), and never try to get past a bot wall. The census and v2 also refuse private addresses; the v1 `crawl` does not, so give it only seeds you trust.
+
+```mermaid
+flowchart LR
+    S[seeds, links,<br/>sitemaps, redirects] --> T{trap rules,<br/>seen?, budget}
+    T -->|new, within budget| F[(front queues<br/>4 tiers on disk)]
+    F -->|by weight| B[back queues<br/>one per host, min-heap<br/>on next allowed time]
+    B -->|lease| H[HTTP fetch<br/>robots.txt, per-IP limit,<br/>conditional GET]
+    H --> C{classify}
+    C -->|JavaScript shell,<br/>within budget| J[Chromium pool<br/>behind guarded proxy]
+    J --> C
+    C -->|links, OPIC cash| T
+    C -->|record + end of lease,<br/>one atomic write| O[(outbox)]
+    O --> W[writer thread<br/>Parquet / WARC]
+```
+
+*v2. The v1 pipeline is [drawn below](#v1-pipeline).*
+
+## Try it
+
+```powershell
+# v1: census of the first 1,000 domains of a Tranco list (https://tranco-list.eu)
+cargo run --release -p drum-frontier --features census -- census --input tranco.csv --limit 1000 --out census-out
+
+# v2: a live deep crawl; run it again to continue
+cargo run --release -p drum-frontier --features deep -- crawl --state-dir crawl-state --max-pages 1000 https://www.rust-lang.org
+
+# v2 against the trap farm, offline: every table in the next section (Windows, about 20 minutes)
+powershell -ExecutionPolicy Bypass -File benchmarks/run_v2_bench.ps1
+```
+
+On Linux or macOS, start the farm and point a crawl at it by hand:
+
+```sh
+cargo run --release -p drum-frontier --features deep --example trap_farm -- --seeds-out seeds.txt &
+cargo run --release -p drum-frontier --features deep -- crawl --state-dir farm-state --seeds seeds.txt \
+  --test-farm 127.0.0.1:8077 --test-farm-delay-ms 100 --default-domain-budget 50
+```
+
+## v2 on a hostile web: the trap farm
+
+`examples/trap_farm` serves 500 made-up sites from one local port: 60% ordinary interlinked sites with sitemaps, 10% endless agendas and shop filters, 10% near-duplicates that differ in a ray ID and a time, and 5% each of tarpits (10 bytes a second), redirect chains and loops, script-only shells, and rate-limited sites with forbidden areas. It is deterministic, so what a perfect crawl fetches is known beforehand, and it keeps its own log of what it was asked. Full report: [benchmarks/results/trap-farm.md](benchmarks/results/trap-farm.md).
+
+| check | measured |  |
+|---|---|---|
+| at least 50,000 page requests | 53,700 | pass |
+| every endless site stops at exactly 50 pages | 50 to 50 pages on 600 sites in 6 crawls | pass |
+| no request to a disallowed URL | 0 | pass |
+| never two requests at once to one host | at most 1 | pass |
+| peak memory of the crawler under 450 MB, in any run | 187 MB resident, 185 MB private | pass |
+| over 80% of rendered shells give text | 100.0% of 250 | pass |
+| rendering adds under 15% wall time | +0.8% (80 s against 80 s) | pass |
+| over 90% of conditional requests answered 304 | 100.0% of 48,775 (91.0% of all page requests) | pass |
+| no record twice after 2 Ctrl+C stops | 53,400 rows, 53,400 URLs | pass |
+| no ordinary page lost after 2 Ctrl+C stops | 0 of 45,000 missing | pass |
+| no ordinary page lost without a stop | 0 of 45,000 missing | pass |
+| budgets hold across the stops | 50 on every endless site | pass |
+
+|  | with rendering | without | recrawl |
+|---|---|---|---|
+| page requests | 53,700 | 53,700 | 53,575 |
+| wall time | 80 s | 80 s | 32 s |
+| 95% of pages in after | 29 s | 21 s | 18 s |
+| pages/s, busiest 10 s | 2,028 | 2,664 | 2,926 |
+| first byte p50 / p95 / p99 | 1.7 / 6.4 / 10.1 ms | 2.3 / 7.3 / 11.4 ms | 1.7 / 8.2 / 10.9 ms |
+| whole request p50 / p95 / p99 | 1.9 / 6.8 / 12.6 ms | 2.5 / 7.8 / 16.6 ms | 1.8 / 8.3 / 11.1 ms |
+| peak RSS, crawler | 187 MB | 180 MB | 184 MB |
+| peak private memory, crawler | 185 MB | 178 MB | 180 MB |
+| peak RSS, Chromium | 636 MB | 0 MB | 0 MB |
+| peak open sockets | 502 | 500 | 500 |
+| peak `TIME_WAIT` | 1,181 | 1,523 | 678 |
+
+> i7-1355U laptop, 8 GB RAM (about 1.5 GB free), on mains power, Windows 11, 21 December 2026, commit `705a0f9`. 256 requests in flight, 1,024 active hosts, 100 ms between requests to a host (1 s, the live minimum, would measure waiting).
+
+- **Rendering is not free.** Total time hides that, because each run ends with a minute of tarpits timing out. 95% of pages were in after 29 s with rendering against 21 s without (means of three runs each): the crawler and Chromium share twelve threads. In an earlier run on battery with less free memory it was 46 s against 24 s, and Chromium alone took up to 1.5 GB. On the live web, where the network sets the pace, this matters far less.
+- **Budgets do the work, not URL rules.** The farm's endless sites mostly use URLs that look harmless. Links from other sites raise a budget, up to 10 times; nothing on the farm links to its traps. A ring of trap sites linking to each other would earn more than 50 pages each, though never without limit.
+- **Exact counts found a bug.** Runs differed by one page in 53,700. URLs that robots.txt forbids held places in their site's budget until their turn came, and once crowded out a page. All six runs now agree.
+- **The allocator held more memory than the crawl.** With mimalloc, the default until then, this benchmark peaked at 311 MB of private memory; with Windows' own allocator, 185 MB. On 400 live pages it was 483 MB against 204 MB (one run each). mimalloc was no faster, so it is now off by default (`--features mimalloc`). Linux and macOS are not measured.
+
+## v2 on the live web: 25,000 pages
+
+Seeds: the first 500 domains of Tranco list `YZQXG`. DNS over HTTPS, Parquet output, 128 requests in flight, at least 1 s between requests to a host, 100 pages per domain to start with, rendering off. The same laptop, on battery, over a home connection, 21 December 2026; one run each, so expect some noise. Full report of the second: [benchmarks/results/live.md](benchmarks/results/live.md).
+
+| | 1,024 active hosts, idle 3 s (`78e1fa8`) | 200 active hosts, idle 15 s (`6b57829`, now the default) |
+|---|---|---|
+| 25,000 page requests in | 715 s (35.0/s) | 415 s (60.2/s) |
+| Requests without a new TLS handshake | 3.1% | 89.0% |
+| Peak `TIME_WAIT` / open sockets | 4,104 / 559 | 482 / 392 |
+| Whole request p50 / p95 / p99 | 1,637 / 7,295 / 15,008 ms | 599 / 4,330 / 15,008 ms |
+| First byte p50 / p95 / p99 | 648 / 2,527 / 6,582 ms | 464 / 1,757 / 5,030 ms |
+| TLS handshake p50 / p95 / p99, new connections only | 308 / 1,613 / 3,740 ms | 174 / 1,073 / 2,189 ms |
+| DNS p50 / p95 / p99, **cache misses only** | 397 / 1,685 / 3,883 ms | 261 / 1,852 / 3,076 ms |
+| Pages written, all different | 24,046 | 24,456 |
+| Hosts | 2,312 | 828 |
+| Peak memory, resident / private | 398 / 387 MB | 327 / 332 MB |
+| Parquet compression | 3.04x | 3.23x |
+
+- **Fewer hosts at a time is faster.** With 1,024 hosts taking turns, a host came round about every 30 s, after its connection had been closed, and nearly every request paid for a new handshake. The price is breadth: a third as many hosts in the same number of pages. `--active-hosts 1024` brings it back.
+- **Slow DNS is not a broken cache.** In the second run 94.6% of requests found their address in the cache, in well under a millisecond; the DNS row is about the rest. A query to Cloudflare or Quad9 takes 100 to 200 ms from here with the line idle, and more while a crawl fills it. Waiting for one of the 64 lookup slots took 0 ms at the median and 447 ms at p95. About a third of the lookups were for records that had expired.
+- **Going faster needed better manners.** A first run with 200 hosts took 339 s, but drew 2,309 answers of `403`: sites of one hoster served us, then shut us out, and the crawler kept asking. It now gives up a host after five refusals in a row and slows down for the rest of its network. With that: 180.
+- **That run also wrote one page twice.** A link to `https://info@example.com/` and the plain address counted as two pages. The benchmark's check caught it; both spellings are now one.
+
+Reproduce with `benchmarks/run_v2_bench.ps1 -Benchmark B -Tranco tranco.csv`.
+
+## v1 on the real web: 100,000 domains
+
+| | |
+|---|---|
+| Domains | 100,000 |
+| Time | 24.5 minutes, 68 domains/s |
+| Peak memory | 339 MB |
+| Servers contacted | 57,410 IP addresses |
+| Answered for robots.txt | 61,192 |
+| Homepage answered | 74,265 |
+
+What the sites said about AI crawlers is in the [write-up](docs/census-100k.md). How the census got faster and steadier with v2's networking is in [v1 against v2](#v1-against-v2-5000-domains).
+
+## v1 pipeline
+
+DRUM deduplication on disk (IRLbot), with 3 dependencies in the default build. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP.
 
 ```mermaid
 flowchart LR
@@ -21,7 +157,7 @@ flowchart LR
     H --> R[escalated_results.jsonl]
 ```
 
-## Benchmarks
+## v1 benchmarks
 
 Every number below is copied from command output on this machine; nothing is estimated.
 
@@ -147,6 +283,77 @@ What each run spent its page slots on, from `pages.jsonl`:
 - archive.org rendered 822 KB and yielded 0 characters: its content lives in shadow DOM, which `innerText` does not enter. Extraction now walks open shadow roots and slots when the normal pass finds little text: archive.org now gives 164 characters, still under the 250-character threshold.
 - Many STILL_EMPTY pages are genuinely sparse first screens: Google's homepage, a Kahoot PIN prompt, SSO logins, logged-out app shells. Two pages went from RENDERED to STILL_EMPTY between the two renders (auth0 marketplace, naver). The fixes only add text, so that change came from the live sites.
 
+## Deep crawl: resumable, multi-hop
+
+`drum-frontier crawl --state-dir DIR` (feature `deep`) follows links for as long as you let it, and picks up where it stopped after Ctrl+C, a crash or `kill -9`. Without `--state-dir`, `crawl` is still the single-run crawler above, with the same flags and files.
+
+```sh
+cargo run --release -p drum-frontier --features deep -- crawl \
+  --state-dir crawl-state --seeds seeds.txt --max-depth 5 --default-domain-budget 100
+# Run the same command again to continue; add --recrawl to revisit with conditional GETs.
+```
+
+How it is built (`src/frontier/`, `src/deep.rs`):
+
+- **Mercator two-level frontier.** Four priority tiers in an embedded [fjall](https://github.com/fjall-rs/fjall) LSM store (LZ4): seeds and sitemap URLs, high-OPIC and cross-domain links, shallow same-host links, deep links. In memory, at most 200 hosts (`--active-hosts`) are active, each with one FIFO of prefix-compressed `/path?query` bytes (the host is stored once), ordered by a min-heap on the time the host may next be asked. An empty host queue refills from its tiers by weight (8:4:2:1).
+- **Leases.** Popping a URL writes a lease in the same atomic batch. Leases left by a stopped or crashed process go back to the queue on start without costing the URL a try. A lease older than 120 s is taken back during a run.
+- **Exactly once.** Each output record is saved in the same atomic batch as the step that made it, and kept until a file holding it is on disk (see Output below). Tests kill the crawl process 5 times with JSON lines and 4 times with Parquet and WARC; every page is written exactly once.
+- **Dedup and traps.** Canonical URLs (lowercase host, no fragment, no `utm_*`/`fbclid`/`gclid`/`ref`, sorted query) are checked against a Bloom filter (16 MiB for 10M URLs), then the seen-set on disk. `<link rel="canonical">` to an already-fetched page on the same domain stops link-following. Rejected before queueing: over 512 bytes, over 12 path segments, over 6 query parameters, binary extensions, repeating segments (`/a/b/a/b/`), calendar paths (`/cal/2026/01/02/`).
+- **BEAST budgets.** Each registrable domain may admit `--default-domain-budget` URLs (default 100), checked before queueing. Links from other domains raise it, by 25% of the default per distinct referring domain up to 10×, but only after 5 pages and while at most 20% of its pages are near-duplicates (MinHash, `shingle.rs`).
+- **OPIC.** Seeds start with 1.0 cash; a page splits its cash among its links, a cross-domain link getting a double share. Cash picks the tier, and a URL found again with more cash moves up.
+- **Sitemaps.** `Sitemap:` lines in robots.txt are fetched as their own queue entries (same registrable domain only, one level of index nesting). `.xml` and `.xml.gz` are parsed as a stream, capped at 10 MiB decompressed and 10,000 entries per file, 10 files per domain.
+- **Recrawl.** ETag, Last-Modified, content hash and fetch time are kept per URL. `--recrawl` queues every known page again with `If-None-Match`/`If-Modified-Since`; a `304` is recorded as unchanged and its body is never sent.
+- **Politeness.** robots.txt per host (RFC 9309; 5 redirects; unreachable means disallow, host given up after 3 failures), one request per host at a time, then `max(1 s, Crawl-delay)`; hosts asking over 60 s are skipped. `429`/`503` wait for `Retry-After` (cap 10 min). Per-IP limits, SSRF checks on every address, DoH, and optional Web Bot Auth signing as in the census. Redirects are queued, not followed, so each target passes its own robots.txt and budget.
+- **Our outage is not their fault.** When a request fails and no server has answered since it started, the crawler checks whether servers that answered before are still reachable. If not, the URL goes back without costing a try and the crawl pauses (5 s, doubling to 60 s), then probes with one request at a time. I added this after a live run hit a network drop: requests stalled in DNS, and the crawler started giving up on healthy hosts.
+- **Stopping.** Ctrl+C, Ctrl+Break or SIGTERM: nothing new starts, running requests get 10 s, the rest are put back, and the output and store are synced.
+
+**Live run.** 2026-12-20, 30 seeds (wikipedia.org, mozilla.org, python.org, gov.uk, arxiv.org, ...), 64 requests in flight, budget 60 pages per domain, DoH, unsigned. I ran it for 60 s, stopped it with Ctrl+C, resumed for 60 s, stopped it again, then resumed for 300 more page requests.
+
+| | |
+|---|---|
+| Page requests | 3,086 in 3 runs (about 24/s while running) |
+| Lines in `pages.jsonl` | 3,074, no URL repeated |
+| Registrable domains reached | 1,007 |
+| Link depth | 0: 47, 1: 856, 2: 1,145, 3: 788, 4: 218, 5: 20 |
+| Statuses | 200: 2,357; redirects: 620; 403: 81; 404: 12 |
+| Host-seconds with two requests to one host | 0 |
+| Ctrl+C to exit | 9.0 s and 10.2 s (64 requests were running) |
+| State on disk | 19 MB |
+
+The first live run, before the outage check existed, stalled after 40 s with every request waiting on DNS, and the connection itself was down. I cannot tell whether the crawl's own load caused the drop; the crawl now survives it either way, and a test takes its fixture server down for 8 s mid-crawl.
+
+### JavaScript rendering, output files, telemetry
+
+```sh
+cargo run --release -p drum-frontier --features deep -- crawl --state-dir crawl-state \
+  --seeds seeds.txt --enable-js-fallback --max-js-per-domain 10 --js-workers 2 --out-format both
+duckdb -c "select render_tier, count(*), sum(js_rescued::int) from 'crawl-state/pages-*.parquet' group by 1"
+```
+
+- **Two tiers (`js_tier.rs`).** Pages are read over plain HTTP. Only a page classified NEEDS_JS (almost no text, plus a script-shell marker) goes to headless Chromium, if its domain has budget left. The host gets its usual pause first, and the rendered HTML runs through the same extractor, classifier and near-duplicate check. `render_tier` is `http` or `cdp`; `js_rescued` means the render gave at least 250 characters of real text. **Bot challenges are never rendered**: using a browser to get past them would be evading a block.
+- **Bounded.** Raw CDP over one WebSocket per browser, `--js-workers` browsers started on first need, four tabs in all, a fresh browser context per page, a 15 s deadline. A dead browser is started again; after three failed starts, or with no browser installed, the crawl warns and goes on over HTTP. On Windows a job object ends the browsers even if the crawler is killed.
+- **Fenced.** Chromium's only network is a proxy inside the crawler, which resolves names through the same SSRF-checked DNS cache, so page scripts cannot reach loopback or private addresses. Images, fonts, styles, media and 26 tracker domains are refused before they are sent. The page may not navigate away, and requests to its own origin obey its robots.txt. Requests to other origins are not checked against theirs.
+- **Output (`sink.rs`).** One writer thread behind a 256-record channel; when it is full, no new fetch starts. `parquet` (default): Zstd level 3, row groups of 1,000, a new file every 10,000 rows or 5 minutes, under a `.tmp` name until complete. `warc`: WARC 1.1, one gzip member per record, bodies as sent up to 512 KiB, `revisit` records for `304`. `both`, or `jsonl` for the old `pages.jsonl`. Each record is stored in the frontier in the same atomic step as the crawl, and deleted once a complete file holds it. That is why killing the process never loses or repeats a row, even though a half-written Parquet file cannot be read.
+- **`simhash_cluster`** is the near-duplicate cluster within a domain. It comes from the crawler's MinHash sketches, not from SimHash.
+- **Telemetry (`telemetry.rs`).** Every 5 s and at the end: p50/p95/p99 from HDR histograms for DNS, TLS, time to first byte, total and rendering; HTTP and Chromium page counts, rescue rate, `304` hit rate, queue depths on disk and in memory, budget and trap rejections, open sockets, memory. A small `hyper` connector times TLS apart from TCP. Cached lookups and reused connections are left out of the DNS and TLS percentiles rather than counted as zero.
+
+**Live run.** 2026-12-21, the same 30 seeds, rendering on, `--out-format both`, 64 in flight. 45 s, then Ctrl+C: 829 page requests. DuckDB read 815 unique rows, and `warcio` verified the digest of every WARC record. Then I killed the crawler outright 28 s into a second run and resumed for 30 s: 1,095 unique URLs, the same set in both formats, and none of the 12 Chromium processes left behind.
+
+| First run | p50 | p95 | p99 |
+|---|---|---|---|
+| DNS (uncached) | 134 ms | 709 ms | 1,802 ms |
+| TLS handshake | 128 ms | 1,091 ms | 2,560 ms |
+| Time to first byte | 260 ms | 1,431 ms | 3,647 ms |
+| Whole request | 641 ms | 3,301 ms | 6,271 ms |
+
+Rendering was rare: 13 attempts among 582 HTML pages. 12 rendered, 6 of them with at least 250 characters of text that plain HTTP had not shown (Auth0 Marketplace, scoop.sh, a NASA image page), at a median of 7.4 s each. The telemetry also showed up to 692 open sockets for 64 running requests. Connections idled for 10 s while hosts mostly came back later than that. Shorter idle times cut the sockets; fewer active hosts (see the 25,000-page run) then made the connections useful.
+
+Tests (`deep/tests.rs`, `frontier/tests.rs`) run against local servers: multi-hop discovery and depth limit, strict per-host spacing, the budget cap on an endless site, trap rejection, gzip sitemap indexes with CDATA, `304` recrawl, Retry-After, canonical duplicates, bot walls, unreachable robots.txt, the network outage, Ctrl+C draining, `--max-pages` as a pause, lease recovery after a stop, and 25 simulated crashes plus 5 real process kills with nothing lost or repeated.
+
+robots.txt files are kept in the frontier for up to 24 hours, as fetched, so a resumed run neither asks for them again nor misses a change of user agent. From two copies of one saved crawl (one run each, 30 s and then Ctrl+C), a resume without this made 291 page requests and 1,023 for robots.txt; with it, 711 and 79.
+
+Limits: Memory in that run was 300 to 490 MB, not counting Chromium, with the mimalloc allocator that was the default then; see the trap farm section. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
+
 ## Live Inspector API
 
 `drum-frontier serve` (feature `serve`; the Docker image installs it as `web-kernel`) runs one URL through the crawler's own modules and streams each stage as Server-Sent Events. My [site](https://ktsomani.github.io) has a front end for it.
@@ -187,15 +394,33 @@ cargo run --release -p drum-frontier --features census -- census \
 cargo run --release -p drum-frontier --features census -- census-report --input census-out/results.jsonl
 ```
 
-Per domain, strictly in sequence: `robots.txt` (https, then http on a TLS/connect failure), optionally `GET /llms.txt` (4 KiB, validated), then `GET /` only if robots.txt allows it, signed with the existing RFC 9421 / Web Bot Auth signer. The HTML is reduced to one JSON line and dropped.
+Per domain, strictly in sequence: `robots.txt` (https, then http on a TLS/connect failure), optionally `GET /llms.txt` (4 KiB, validated), then `GET /` only if robots.txt allows it, signed with the existing RFC 9421 / Web Bot Auth signer. The homepage is extracted while it streams in, in one pass over the chunks (`lol_html` tokenizer plus one multi-pattern search), so its HTML is never held; what remains is one JSON line.
 
-- **Two-level politeness, BUbiNG-style.** Each host gets 2–3 sequential requests. Each resolved IP has its own semaphore (`--ip-max-inflight`), a minimum gap between dispatches (`--ip-delay-ms`), and exponential backoff after a `429`/`503` (1 s, 2 s, 4 s, capped at 10 s). That way 3,000 parked domains on one shared-hosting IP get a trickle, not a burst. A global semaphore (200) keeps sockets well under a home router's NAT table.
-- **DNS once.** A bounded cache (50K entries) keeps positive and negative answers, so a dead name is never asked twice. At most 64 system lookups run at once, each gets 5 s and one retry, and only NXDOMAIN is cached long: on a first 1K run, 200 simultaneous getaddrinfo calls on Windows turned youtube.com and netflix.com into 72 false DNS timeouts. A home ISP resolver under sustained load can also start answering NXDOMAIN for everything: on a 30K run that once wrote about 21,800 false "no such host" records in 15 s. So a circuit breaker watches the last 200 answers; above 70% failures it pauses all lookups (and with them all dispatch) and probes known-good names with backoff until they resolve again. Every NXDOMAIN is also held back and re-checked from scratch at the end of the run before it is written.
-- **Choice of resolver.** `--dns-mode system` (default) uses the machine's resolver. `doh` asks 1.1.1.1 and 8.8.8.8 over HTTPS; `udp` asks 1.1.1.1, 8.8.8.8 and 9.9.9.9 in turn. Both avoid ISP rate limits and DNS sinkholes. A timeout or SERVFAIL moves on to the next resolver, and an NXDOMAIN needs a second resolver to agree, because Quad9 gives that answer for names on its blocklist. On one Tranco top-1K comparison from an Indian home connection, 19 of the 20 names that the ISP's resolver sent to a dead address reached a live server through `doh` (the other does not resolve), and timeouts fell from 88 to 51. It is also reqwest's resolver, so redirect hops reuse it and every address passes the same SSRF guard as the Live Inspector.
+- **Two-level politeness, BUbiNG-style.** Each host gets 2–3 sequential requests. Each resolved IP has its own semaphore (`--ip-max-inflight`), a minimum gap between dispatches (`--ip-delay-ms`), and exponential backoff after a `429`/`503` (1 s, 2 s, 4 s, capped at 10 s). That way 3,000 parked domains on one shared-hosting IP get a trickle, not a burst. Redirects are followed one hop at a time, and each hop waits for its own address's slot and backoff. A global semaphore (200) keeps sockets well under a home router's NAT table.
+- **DNS once.** A bounded cache (50K entries) keeps positive and negative answers, so a dead name is never asked twice. Entries live as long as their DNS records say, between 60 s and an hour. At most 64 lookups run at once, each gets 5 s and one retry: on a first 1K run, 200 simultaneous getaddrinfo calls on Windows turned youtube.com and netflix.com into 72 false DNS timeouts. A home ISP resolver under sustained load can also start answering NXDOMAIN for everything: on a 30K run that once wrote about 21,800 false "no such host" records in 15 s. So a circuit breaker watches the last 200 answers; above 70% failures it pauses all lookups (and with them all dispatch) and probes known-good names with backoff until they resolve again. Every NXDOMAIN is also held back and re-checked from scratch at the end of the run before it is written.
+- **Choice of resolver.** `--dns-mode doh` (default) asks 1.1.1.1 and 9.9.9.9 over HTTPS from inside the process (`hickory-resolver`); `dot` does so over TLS, and `udp` asks 1.1.1.1, 8.8.8.8 and 9.9.9.9 in plain DNS. All three avoid ISP rate limits and, unless plain DNS is intercepted, DNS sinkholes. `system` uses the machine's resolver, and is the fallback if the public ones cannot be reached. A timeout or SERVFAIL moves on to the next resolver, and an NXDOMAIN needs a second resolver to agree, because Quad9 gives that answer for names on its blocklist. On one Tranco top-1K comparison from an Indian home connection, 19 of the 20 names that the ISP's resolver sent to a dead address reached a live server through `doh` (the other does not resolve), and timeouts fell from 88 to 51. Every address passes the same SSRF guard as the Live Inspector, on every redirect hop, including redirects to a literal IP.
 - **Hard limits.** 3 s connect/TLS, 6 s per request, 3 redirects, 256 KiB robots.txt, and 512 KiB homepage bodies (the stream is dropped at the cap).
-- **Measured per site.** Plain RFC 9309 verdicts at `/` for `*`, GPTBot, ClaudeBot, PerplexityBot, ExaSearchBot, Google-Extended, CCBot, Bytespider, Applebot-Extended and Amazonbot, and whether each bot is named. Also: `Content-Signal` (incl. `use=`), Cloudflare's managed block, RSL `License:`, `llms.txt`, and `402` split into `crawler-price` (Pay Per Crawl) and `x402`. The existing classifier separates real content from `200` challenge walls, empty JS shells, SPA shells and near-empty pages (under 250 bytes of text). A scan looks for instruction-override phrases in comments or hidden elements and stores a 120-character redacted snippet. The CDN is read from headers.
+- **Measured per site.** Plain RFC 9309 verdicts at `/` for `*`, GPTBot, OAI-SearchBot, ClaudeBot, Claude-SearchBot, PerplexityBot, ExaSearchBot, Google-Extended, CCBot, Bytespider, Applebot-Extended and Amazonbot, and whether each bot is named. A web page served as robots.txt is counted apart, as a soft 404. Also: `Content-Signal` (incl. `use=`), IETF AIPREF `Content-Usage` (robots.txt rules and response header), Cloudflare's managed block, RSL `License:`, `llms.txt`, and `402` split into `crawler-price` (Pay Per Crawl) and `x402`. The existing classifier separates real content from `200` challenge walls, empty JS shells, SPA shells and near-empty pages (under 250 bytes of text). A scan looks for instruction-override phrases in comments or hidden elements and stores a 120-character redacted snippet. The CDN is read from headers.
 - **Near-duplicates (Broder 1997).** Text is normalized: digit-bearing tokens are dropped, so dates and ray IDs don't split a template. It is cut into 5-word shingles and sketched as 16 × u32 MinHash (64 bytes per page). The report bands sketches 8 × 2 for LSH, verifies candidates at Jaccard ≥ 0.75 and merges them with union-find. Within a bucket, each page is compared with the first page and with the previous one, so 10,000 identical parked pages cost 20,000 comparisons, not 50 million.
 - **Crash-safe resume.** On start, an existing `results.jsonl` is scanned into a set of 8-byte hashes, a torn last line is truncated, and finished domains are skipped. `telemetry.jsonl` (every 5 s) records completed domains, rate, active tasks, current and peak RSS, unique IPs, IP backoff events and error rate. The report sums wall time across resumed runs.
+
+### v1 against v2, 5,000 domains
+
+The same top 5,000 Tranco domains (`YZQXG`), one laptop and home connection, 200 in flight, runs alternated v1, v2, v2, v1 on 20 December 2026. Each figure is the mean of two runs.
+
+| | v1 (`--dns-mode system`) | v2 (`--dns-mode doh`, mimalloc) |
+|---|---|---|
+| Wall time | 93 s | 80 s |
+| Domains/s | 54 | 62 |
+| Peak RSS | 247 MB | 306 MB |
+| DNS errors | 0.51% | 0.17% |
+| Timeouts | 8.7% | 6.1% |
+| `TIME_WAIT` peak | 4,266 | 4,459 |
+
+- **mimalloc costs memory here.** v2 with the Windows allocator, now the default, peaked at 259 MB in one run, with the same DNS error rate.
+- **Speed is within the noise of the network.** The two v2 runs took 90 s and 70 s. The DNS gain is steadier: 105 domains that the ISP's resolver sent to a dead address resolved normally in v2.
+- **Streaming did not lower the peak.** Page bodies were not what filled memory, and what does is not yet known.
+- **Classifications agree** on 99.4% of pages fetched by both, the same as between two v1 runs. On 30 of 2,707 pages (1.1%) v2 consistently reads more text: v1 dropped everything after a stray quote inside a tag.
 
 An end-to-end test runs the census against nine local fixture sites. It checks robots gating (a `Disallow: /` site never gets `GET /`), signing, `402`/`429`/challenge/injection detection, resume and the report.
 
@@ -212,7 +437,7 @@ An end-to-end test runs the census against nine local fixture sites. It checks r
 ## Reproduce
 
 ```sh
-# Rust: 232 tests with all features; 82 in the default 3-dependency build
+# Rust: 317 tests with all features (4 need Chrome or Chromium and skip without it); 82 in the default build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
@@ -236,9 +461,13 @@ Needs Rust, Node ≥ 22, npm and `openssl` (for the throwaway signing key, creat
 ## Layout
 
 ```
-crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, classify), inspect (SSE API),
-                        census/ (signals, report), politeness, shingle, net_guard, CLI
+crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, stream, classify), inspect (SSE API),
+                        census/ (signals, report), frontier/ (Mercator tiers on fjall, leases, budgets, sitemaps),
+                        deep (resumable crawl), js_tier (CDP), sink/ (Parquet, WARC),
+                        telemetry, http, politeness, shingle, net_guard, CLI
 cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOCKED through
+                        examples/trap_farm (hostile test web), examples/bench_report
+benchmarks/             run_v2_bench.ps1 and its results
 scripts/                run_hybrid_bench.sh, fixture-server.mjs
 docs/census-100k.md     what the 100,000-domain census found
 ARCHITECTURE.md         single-node limits and the path to 100M+ pages/day

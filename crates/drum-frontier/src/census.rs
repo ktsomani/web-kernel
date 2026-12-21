@@ -4,7 +4,9 @@
 //! Per domain, strictly in sequence: `robots.txt` (https, http fallback on
 //! TLS/connect failure), optionally `GET /llms.txt` (4 KiB, validated), then `GET /` only if
 //! our own robots policy allows it, signed with RFC 9421 / Web Bot Auth
-//! when a key is given. Each response is reduced to a compact record right
+//! when a key is given. Redirects are followed one hop at a time, each under
+//! its own address's limits. A homepage is extracted while it streams in and
+//! its HTML never held. Each response is reduced to a compact record right
 //! away (status taxonomy, 402 protocol, soft blocks and JS shells, hidden
 //! prompt-injection text, CDN, a MinHash sketch) and the HTML is dropped.
 //!
@@ -47,11 +49,15 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::crawl::robots::RobotsRules;
 use crate::crawl::signing::HttpSigner;
+use crate::crawl::stream::{Page, PageStream};
 use crate::politeness::upstream::{DnsMode, Upstream};
-use crate::politeness::{CachedResolver, DnsCache, IpLimiter, IpLimits};
-use crate::shingle::{fingerprint_page, sketch_to_hex};
+use crate::politeness::{CachedResolver, DnsCache, IpLimiter, IpLimits, IpPermit};
+use crate::shingle::{fingerprint_stripped, sketch_to_hex};
 use crate::url_norm::normalize;
-use signals::{bot_verdicts, cdn_fingerprint, classify_402, page_verdict, robots_signals, scan_injection};
+use signals::{
+    bot_verdicts, cdn_fingerprint, classify_402_page, header_content_usage, robots_content_usage, robots_is_html,
+    robots_signals, stream_verdict,
+};
 
 pub const RESULTS_FILE: &str = "results.jsonl";
 pub const TELEMETRY_FILE: &str = "telemetry.jsonl";
@@ -114,7 +120,7 @@ impl CensusConfig {
             signer: None,
             connect_timeout: Duration::from_secs(3),
             dns_timeout: Duration::from_secs(5),
-            dns_mode: DnsMode::System,
+            dns_mode: DnsMode::default(),
             request_timeout: Duration::from_secs(6),
             max_redirects: 3,
             robots_cap: 256 * 1024,
@@ -232,9 +238,63 @@ struct Shared {
     token: String,
     client: reqwest::Client,
     dns: Arc<DnsCache>,
+    /// The mode in use: `cfg.dns_mode`, or `system` after a fallback.
+    dns_mode: DnsMode,
     ips: IpLimiter,
+    bufs: BufPool,
     counters: Counters,
     nx_pending: std::sync::Mutex<Vec<(u64, String)>>,
+}
+
+impl Shared {
+    fn new(cfg: CensusConfig, dns: DnsCache, dns_mode: DnsMode) -> io::Result<Shared> {
+        let dns = Arc::new(dns.allow_private(cfg.allow_private_addresses));
+        let client = reqwest::Client::builder()
+            .connect_timeout(cfg.connect_timeout)
+            .timeout(cfg.request_timeout)
+            // `Shared::open` follows redirects itself, one polite hop at a time.
+            .redirect(Policy::none())
+            .dns_resolver(Arc::new(CachedResolver(Arc::clone(&dns))))
+            // Few idle sockets: a home router's NAT table is the real limit.
+            .pool_max_idle_per_host(1)
+            // robots.txt, llms.txt and / go out back to back on one kept-alive
+            // socket (fewer TIME_WAITs, which Windows runs out of first); 5 s
+            // later it is closed, so idle TLS state never piles up.
+            .pool_idle_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(io::Error::other)?;
+        Ok(Shared {
+            token: cfg.product_token(),
+            ips: IpLimiter::new(cfg.ip),
+            cfg,
+            client,
+            dns,
+            dns_mode,
+            bufs: BufPool::default(),
+            counters: Counters::default(),
+            nx_pending: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+/// The DNS cache over the configured upstream. If public resolvers cannot
+/// be reached at all (a network that blocks them), say so and use the
+/// system's rather than record every domain as unresolvable.
+pub(crate) async fn open_dns(mode: DnsMode, entries: usize, timeout: Duration) -> io::Result<(DnsCache, DnsMode)> {
+    let cache = || DnsCache::new(entries, timeout);
+    if mode != DnsMode::System {
+        let upstream = Upstream::new(mode, timeout).map_err(io::Error::other)?;
+        for probe in ["cloudflare.com", "wikipedia.org", "example.com"] {
+            if upstream.query(probe, timeout).await.result.is_ok() {
+                return Ok((cache().with_upstream(upstream), mode));
+            }
+        }
+        eprintln!(
+            "warning: public DNS over {} is unreachable from here; using the system resolver",
+            mode.as_str()
+        );
+    }
+    Ok((cache(), DnsMode::System))
 }
 
 /// Survey one domain and hand its record to the writer. With `defer_nx`,
@@ -302,15 +362,25 @@ pub const TRANSPORT_ERRORS: &[&str] = &[
 
 // ---- HTTP -----------------------------------------------------------------------
 
-struct Fetched {
+struct Fetched<'a> {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    truncated: bool,
     final_url: Url,
+    body: PooledBuf<'a>,
 }
 
-fn error_kind(e: &reqwest::Error) -> &'static str {
+struct Home {
+    status: u16,
+    headers: Vec<(String, String)>,
+    final_url: Url,
+    page: Page,
+    /// Body bytes read.
+    bytes: usize,
+    /// The body was cut at the cap or by a network error.
+    truncated: bool,
+}
+
+pub(crate) fn error_kind(e: &reqwest::Error) -> &'static str {
     let mut chain = e.to_string().to_ascii_lowercase();
     let mut src = std::error::Error::source(e);
     while let Some(s) = src {
@@ -374,62 +444,204 @@ impl Shared {
         h
     }
 
-    /// One request under the per-IP limiter. Bodies stream into a buffer
-    /// of at most `cap` bytes; past that the response is dropped mid-stream
-    /// (closing the connection) and `truncated` is set.
-    async fn fetch(&self, ip: IpAddr, method: reqwest::Method, url: &Url, cap: usize) -> Result<Fetched, &'static str> {
-        let permit = self.ips.acquire(ip).await;
-        let mut req = self.client.request(method.clone(), url.as_str());
-        for (k, v) in self.headers(method.as_str(), url, true) {
-            req = req.header(k, v);
+    /// The address a URL's host is reached at: DNS through the cache, then
+    /// the SSRF guard. Literal addresses take the same path, which the HTTP
+    /// client's resolver hook would never see.
+    async fn address(&self, url: &Url) -> Result<IpAddr, &'static str> {
+        let host = url.host_str().ok_or("error")?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        match self.dns.lookup(host).await {
+            Ok(ips) => Ok(ips[0]),
+            Err(e) => Err(e.label()),
         }
-        let mut resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                self.ips.report(ip, None);
-                return Err(error_kind(&e));
+    }
+
+    /// `GET` a URL, following up to `max_redirects` redirects. Every hop
+    /// resolves, passes the SSRF guard, waits for *its own* address's slot,
+    /// spacing and backoff, is signed for its own URL, and reports its
+    /// status to the limiter. The request timeout covers all hops together
+    /// but not the time spent waiting politely.
+    async fn open(&self, start: &Url) -> Result<Opened, &'static str> {
+        let mut url = start.clone();
+        let mut left = self.cfg.request_timeout;
+        let mut hops = 0;
+        loop {
+            let ip = self.address(&url).await?;
+            let permit = self.ips.acquire(ip).await;
+            let sent = Instant::now();
+            let mut req = self.client.get(url.as_str()).timeout(left);
+            for (k, v) in self.headers("GET", &url, true) {
+                req = req.header(k, v);
             }
-        };
-        let status = resp.status().as_u16();
-        self.ips.report(ip, Some(status));
-        let headers: Vec<(String, String)> = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
-            .collect();
-        let final_url = resp.url().clone();
-        let mut body = Vec::new();
-        let mut truncated = false;
-        if method != reqwest::Method::HEAD {
-            loop {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        let room = cap - body.len();
-                        if chunk.len() > room {
-                            body.extend_from_slice(&chunk[..room]);
-                            truncated = true;
-                            break;
-                        }
-                        body.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    // Headers arrived; keep what the body gave so far.
-                    Err(_) => {
-                        truncated = true;
-                        break;
-                    }
+            let mut resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    self.ips.report(ip, None);
+                    return Err(error_kind(&e));
                 }
+            };
+            let status = resp.status().as_u16();
+            self.ips.report(ip, Some(status));
+            let location = resp
+                .headers()
+                .get("location")
+                .filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308))
+                .and_then(|v| url.join(v.to_str().ok()?).ok());
+            let Some(next) = location else {
+                let headers = resp
+                    .headers()
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+                    .collect();
+                return Ok(Opened {
+                    status,
+                    headers,
+                    url,
+                    resp,
+                    _permit: permit,
+                });
+            };
+            if hops == self.cfg.max_redirects {
+                return Err("too_many_redirects");
+            }
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err("error");
+            }
+            // Finish a small redirect body so the connection can be reused.
+            if resp.content_length().is_some_and(|n| n <= SMALL_REDIRECT_BODY) {
+                while let Ok(Some(_)) = resp.chunk().await {}
+            }
+            drop(resp);
+            drop(permit);
+            left = left.saturating_sub(sent.elapsed());
+            if left.is_zero() {
+                return Err("timeout");
+            }
+            hops += 1;
+            url = next;
+        }
+    }
+
+    /// A small text resource (robots.txt, llms.txt) in a reused buffer.
+    async fn fetch(&self, url: &Url, cap: usize) -> Result<Fetched<'_>, &'static str> {
+        let mut opened = self.open(url).await?;
+        let mut body = self.bufs.take();
+        opened.read(cap, |chunk| body.extend_from_slice(chunk)).await;
+        Ok(Fetched {
+            status: opened.status,
+            headers: opened.headers,
+            final_url: opened.url,
+            body,
+        })
+    }
+
+    /// A homepage, extracted while it arrives. Error pages are counted, not
+    /// parsed; a `402` is searched for its payment protocol.
+    async fn fetch_page(&self, url: &Url) -> Result<Home, &'static str> {
+        let mut opened = self.open(url).await?;
+        let parse = matches!(opened.status, 200..=299 | 402);
+        let mut stream = PageStream::new();
+        let mut bytes = 0;
+        let truncated = opened
+            .read(self.cfg.body_cap, |chunk| {
+                bytes += chunk.len();
+                if parse {
+                    stream.push(chunk);
+                }
+            })
+            .await;
+        Ok(Home {
+            status: opened.status,
+            headers: opened.headers,
+            final_url: opened.url,
+            page: stream.finish(),
+            bytes,
+            truncated,
+        })
+    }
+}
+
+/// Redirect bodies up to this size are read to keep the connection alive.
+const SMALL_REDIRECT_BODY: u64 = 4 * 1024;
+
+/// The final response of a redirect chain, holding its address's slot.
+struct Opened {
+    status: u16,
+    headers: Vec<(String, String)>,
+    url: Url,
+    resp: reqwest::Response,
+    _permit: IpPermit,
+}
+
+impl Opened {
+    /// Hand at most `cap` body bytes to `sink`; past that, or on an error,
+    /// stop reading (dropping the response closes the connection) and
+    /// return `true`.
+    async fn read(&mut self, cap: usize, mut sink: impl FnMut(&[u8])) -> bool {
+        let mut room = cap;
+        loop {
+            match self.resp.chunk().await {
+                Ok(Some(chunk)) if chunk.len() > room => {
+                    sink(&chunk[..room]);
+                    return true;
+                }
+                Ok(Some(chunk)) => {
+                    sink(&chunk);
+                    room -= chunk.len();
+                }
+                Ok(None) => return false,
+                // Headers arrived; keep what the body gave so far.
+                Err(_) => return true,
             }
         }
-        drop(resp);
-        drop(permit);
-        Ok(Fetched {
-            status,
-            headers,
-            body,
-            truncated,
-            final_url,
-        })
+    }
+}
+
+/// Body buffers shared by all tasks: cleared on return, and shrunk so one
+/// large robots.txt does not pin its size for the rest of the run. Tasks
+/// move between threads at every await, so these are pooled, not
+/// thread-local.
+#[derive(Default)]
+struct BufPool {
+    free: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+/// Capacity a returned buffer may keep.
+const BUF_KEEP: usize = 64 * 1024;
+
+impl BufPool {
+    fn take(&self) -> PooledBuf<'_> {
+        PooledBuf {
+            buf: self.free.lock().unwrap().pop().unwrap_or_default(),
+            pool: self,
+        }
+    }
+}
+
+struct PooledBuf<'a> {
+    buf: Vec<u8>,
+    pool: &'a BufPool,
+}
+
+impl std::ops::Deref for PooledBuf<'_> {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for PooledBuf<'_> {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledBuf<'_> {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        buf.shrink_to(BUF_KEEP);
+        self.pool.free.lock().unwrap().push(buf);
     }
 }
 
@@ -445,8 +657,8 @@ async fn survey(shared: &Shared, rank: u64, domain: &str) -> Map<String, Value> 
     // resolver is degraded must not turn into a false `domain_timeout`.
     let outcome = match resolve_domain(shared, domain, &mut rec).await {
         Err(o) => o,
-        Ok((host, ip)) => {
-            match tokio::time::timeout(shared.cfg.domain_deadline, visit(shared, &host, ip, &mut rec)).await {
+        Ok(host) => {
+            match tokio::time::timeout(shared.cfg.domain_deadline, visit(shared, &host, &mut rec)).await {
                 Ok(o) => o,
                 Err(_) => "domain_timeout".to_owned(),
             }
@@ -456,13 +668,13 @@ async fn survey(shared: &Shared, rank: u64, domain: &str) -> Map<String, Value> 
     rec
 }
 
-/// Validate the domain and resolve it: `(host[:port], first address)`, or
-/// the outcome label when that fails.
+/// Validate the domain and resolve it: `host[:port]`, or the outcome label
+/// when that fails.
 async fn resolve_domain(
     shared: &Shared,
     domain: &str,
     rec: &mut Map<String, Value>,
-) -> Result<(String, IpAddr), String> {
+) -> Result<String, String> {
     let root = match normalize(&format!("https://{domain}/")) {
         Ok(u) => u,
         Err(_) => return Err("invalid_domain".into()),
@@ -478,7 +690,7 @@ async fn resolve_domain(
     };
     let dns_name = root.host().to_owned();
 
-    // DNS once, up front: the per-IP limiter needs the address.
+    // DNS once, up front; the requests below find it in the cache.
     let ips = match shared.dns.lookup(&dns_name).await {
         Ok(ips) => ips,
         Err(e) => {
@@ -486,26 +698,21 @@ async fn resolve_domain(
             return Err(e.label().into());
         }
     };
-    let ip = ips[0];
     rec.insert("dns".into(), json!("ok"));
-    rec.insert("ip".into(), json!(ip.to_string()));
-    Ok((host, ip))
+    rec.insert("ip".into(), json!(ips[0].to_string()));
+    Ok(host)
 }
 
 /// robots.txt, llms.txt and the homepage, one after another.
-async fn visit(shared: &Shared, host: &str, ip: IpAddr, rec: &mut Map<String, Value>) -> String {
+async fn visit(shared: &Shared, host: &str, rec: &mut Map<String, Value>) -> String {
     // robots.txt, with an http:// fallback for broken TLS / no :443.
     let mut scheme = "https";
     let robots_url = |scheme: &str| Url::parse(&format!("{scheme}://{host}/robots.txt")).expect("valid host");
-    let mut robots = shared
-        .fetch(ip, reqwest::Method::GET, &robots_url(scheme), shared.cfg.robots_cap)
-        .await;
+    let mut robots = shared.fetch(&robots_url(scheme), shared.cfg.robots_cap).await;
     if let Err(kind) = robots {
         if matches!(kind, "tls" | "connect" | "refused" | "reset" | "unreachable") {
             scheme = "http";
-            robots = shared
-                .fetch(ip, reqwest::Method::GET, &robots_url(scheme), shared.cfg.robots_cap)
-                .await;
+            robots = shared.fetch(&robots_url(scheme), shared.cfg.robots_cap).await;
         }
     }
     rec.insert("scheme".into(), json!(scheme));
@@ -524,21 +731,15 @@ async fn visit(shared: &Shared, host: &str, ip: IpAddr, rec: &mut Map<String, Va
                     let body = String::from_utf8_lossy(&r.body);
                     rec.insert("robots_bytes".into(), json!(r.body.len()));
                     let root_url = Url::parse(&format!("{scheme}://{host}/")).expect("valid host");
-                    let sig = robots_signals(&body);
-                    if sig.cf_managed {
-                        rec.insert("cf_managed".into(), json!(true));
+                    let soft_404 = robots_is_html(&r.headers, &body);
+                    // Always written: its presence also tells the report
+                    // that this record checked everything below.
+                    rec.insert("robots_soft_404".into(), json!(soft_404));
+                    if !soft_404 {
+                        record_robots(&body, &root_url, rec);
                     }
-                    if !sig.content_signal.is_empty() {
-                        rec.insert("content_signal".into(), json!(sig.content_signal));
-                    }
-                    if !sig.licenses.is_empty() {
-                        rec.insert("rsl_license".into(), json!(sig.licenses));
-                    }
-                    let verdicts = bot_verdicts(&body, &root_url);
-                    let blocked: Vec<&str> = verdicts.iter().filter(|v| v.blocked).map(|v| v.bot).collect();
-                    let named: Vec<&str> = verdicts.iter().filter(|v| v.named).map(|v| v.bot).collect();
-                    rec.insert("bots_blocked".into(), json!(blocked));
-                    rec.insert("bots_named".into(), json!(named));
+                    // A web page has no rules, so this allows everything;
+                    // one with stray rule lines is still obeyed.
                     Some(RobotsRules::parse(&body, &shared.token))
                 }
                 429 => None,
@@ -559,7 +760,7 @@ async fn visit(shared: &Shared, host: &str, ip: IpAddr, rec: &mut Map<String, Va
     if shared.cfg.probe_llms_txt {
         let llms = Url::parse(&format!("{scheme}://{host}/llms.txt")).expect("valid host");
         if gate.allowed(&llms) {
-            let verdict = match shared.fetch(ip, reqwest::Method::GET, &llms, signals::LLMS_TXT_READ).await {
+            let verdict = match shared.fetch(&llms, signals::LLMS_TXT_READ).await {
                 Ok(r) => signals::llms_txt_verdict(r.status, &r.final_url, &r.headers, &r.body),
                 Err(kind) => Err(kind),
             };
@@ -578,7 +779,7 @@ async fn visit(shared: &Shared, host: &str, ip: IpAddr, rec: &mut Map<String, Va
         rec.insert("home_skipped".into(), json!("robots_disallow"));
         return "robots_disallow".into();
     }
-    let home = match shared.fetch(ip, reqwest::Method::GET, &home_url, shared.cfg.body_cap).await {
+    let home = match shared.fetch_page(&home_url).await {
         Ok(h) => h,
         Err(kind) => {
             rec.insert("home_error".into(), json!(kind));
@@ -588,9 +789,30 @@ async fn visit(shared: &Shared, host: &str, ip: IpAddr, rec: &mut Map<String, Va
     analyze_home(home, rec)
 }
 
-/// Reduce the homepage response to fields and an outcome; the body is
-/// dropped when this returns.
-fn analyze_home(home: Fetched, rec: &mut Map<String, Value>) -> String {
+/// What a real robots.txt says about AI crawlers.
+fn record_robots(body: &str, root: &Url, rec: &mut Map<String, Value>) {
+    let sig = robots_signals(body);
+    if sig.cf_managed {
+        rec.insert("cf_managed".into(), json!(true));
+    }
+    if !sig.content_signal.is_empty() {
+        rec.insert("content_signal".into(), json!(sig.content_signal));
+    }
+    if let Some(usage) = robots_content_usage(body, root) {
+        rec.insert("content_usage_robots".into(), json!(usage));
+    }
+    if !sig.licenses.is_empty() {
+        rec.insert("rsl_license".into(), json!(sig.licenses));
+    }
+    let verdicts = bot_verdicts(body, root);
+    let blocked: Vec<&str> = verdicts.iter().filter(|v| v.blocked).map(|v| v.bot).collect();
+    let named: Vec<&str> = verdicts.iter().filter(|v| v.named).map(|v| v.bot).collect();
+    rec.insert("bots_blocked".into(), json!(blocked));
+    rec.insert("bots_named".into(), json!(named));
+}
+
+/// Reduce the homepage response to fields and an outcome.
+fn analyze_home(mut home: Home, rec: &mut Map<String, Value>) -> String {
     let status = home.status;
     rec.insert("home_status".into(), json!(status));
     let domain = rec.get("domain").and_then(Value::as_str).unwrap_or("");
@@ -606,14 +828,16 @@ fn analyze_home(home: Fetched, rec: &mut Map<String, Value>) -> String {
     if let Some(s) = server {
         rec.insert("server".into(), json!(s));
     }
-    rec.insert("raw_bytes".into(), json!(home.body.len()));
+    if let Some(usage) = header_content_usage(&home.headers) {
+        rec.insert("content_usage_header".into(), json!(usage));
+    }
+    rec.insert("raw_bytes".into(), json!(home.bytes));
     if home.truncated {
         rec.insert("truncated".into(), json!(true));
     }
-    let html = String::from_utf8_lossy(&home.body);
 
     if status == 402 {
-        let kind = classify_402(&home.headers, &html);
+        let kind = classify_402_page(&home.headers, &home.page);
         rec.insert("pay402".into(), json!(kind));
         if kind == "other" {
             // Header names only, to identify new payment schemes later.
@@ -638,7 +862,22 @@ fn analyze_home(home: Fetched, rec: &mut Map<String, Value>) -> String {
         };
     }
 
-    let mut page = page_verdict(status, &home.headers, &html);
+    let final_url = home.final_url.as_str();
+    rec.insert("links".into(), json!(home.page.content.links.len()));
+    if let Some(canonical) = home.page.content.resolved_canonical(final_url) {
+        // Only when it says something: another URL than the one fetched.
+        if normalize(final_url).map_or(true, |u| u.as_str() != canonical) {
+            rec.insert("canonical".into(), json!(canonical.chars().take(200).collect::<String>()));
+        }
+    }
+    if let Some(hit) = &home.page.injection {
+        rec.insert(
+            "injection".into(),
+            json!({"phrase": hit.phrase, "location": hit.location, "snippet": hit.snippet}),
+        );
+    }
+    let stripped = std::mem::take(&mut home.page.stripped);
+    let mut page = stream_verdict(status, &home.headers, home.page);
     if home.truncated && page.class != "ok" && page.class != "challenge" && page.text.len() < signals::SHELL_MAX_TEXT_BYTES {
         // The cap cut the page before its text: we cannot tell a shell
         // from a big server-rendered page with a huge <head>.
@@ -649,13 +888,7 @@ fn analyze_home(home: Fetched, rec: &mut Map<String, Value>) -> String {
     if !page.reasons.is_empty() {
         rec.insert("reasons".into(), json!(page.reasons));
     }
-    if let Some(hit) = scan_injection(&html) {
-        rec.insert(
-            "injection".into(),
-            json!({"phrase": hit.phrase, "location": hit.location, "snippet": hit.snippet}),
-        );
-    }
-    if let Some(fp) = fingerprint_page(&page.text, &html) {
+    if let Some(fp) = fingerprint_stripped(&page.text, &stripped) {
         rec.insert("content_hash".into(), json!(fp.content_hash));
         rec.insert("minhash".into(), json!(sketch_to_hex(&fp.sketch)));
         rec.insert("token_count".into(), json!(fp.token_count));
@@ -693,7 +926,7 @@ fn telemetry_line(shared: &Shared, t0: Instant, concurrency: usize, sem: &Semaph
         "ip_backoff_events": shared.ips.backoff_events(),
         "dns_cache_entries": shared.dns.len(),
         "dns_retries": shared.dns.retries.load(Ordering::Relaxed),
-        "dns_mode": shared.cfg.dns_mode.as_str(),
+        "dns_mode": shared.dns_mode.as_str(),
         "dns_degraded": shared.dns.is_degraded(),
         "dns_degraded_events": shared.dns.degraded_events.load(Ordering::Relaxed),
         "dns_degraded_s": shared.dns.degraded_ms.load(Ordering::Relaxed) / 1000,
@@ -739,34 +972,9 @@ pub async fn run(cfg: CensusConfig) -> io::Result<CensusSummary> {
     let done_before = load_completed(&results_path)?;
     let total = Some(count_rows(&cfg.input, cfg.limit)?);
 
-    let dns = Arc::new(
-        DnsCache::new(cfg.dns_cache_entries, cfg.dns_timeout)
-            .with_upstream(Upstream::new(cfg.dns_mode).map_err(io::Error::other)?)
-            .allow_private(cfg.allow_private_addresses),
-    );
-    let client = reqwest::Client::builder()
-        .connect_timeout(cfg.connect_timeout)
-        .timeout(cfg.request_timeout)
-        .redirect(Policy::limited(cfg.max_redirects))
-        .dns_resolver(Arc::new(CachedResolver(Arc::clone(&dns))))
-        // Few idle sockets: a home router's NAT table is the real limit.
-        .pool_max_idle_per_host(1)
-        // robots.txt, llms.txt and / go out back to back on one kept-alive
-        // socket (fewer TIME_WAITs, which Windows runs out of first); 5 s
-        // later it is closed, so idle TLS state never piles up.
-        .pool_idle_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(io::Error::other)?;
     let concurrency = cfg.concurrency.max(1);
-    let shared = Arc::new(Shared {
-        token: cfg.product_token(),
-        ips: IpLimiter::new(cfg.ip),
-        cfg,
-        client,
-        dns,
-        counters: Counters::default(),
-        nx_pending: std::sync::Mutex::new(Vec::new()),
-    });
+    let (dns, dns_mode) = open_dns(cfg.dns_mode, cfg.dns_cache_entries, cfg.dns_timeout).await?;
+    let shared = Arc::new(Shared::new(cfg, dns, dns_mode)?);
 
     // Writer thread: the only owner of results.jsonl.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1024);

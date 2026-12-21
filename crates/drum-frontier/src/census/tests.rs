@@ -58,6 +58,18 @@ enum Site {
     Injected,
 }
 
+const SITES: [Site; 9] = [
+    Site::Open,
+    Site::Closed,
+    Site::Paywall,
+    Site::Throttled,
+    Site::Wall,
+    Site::Parked("alpha-shop.com", "2025-01-03"),
+    Site::Parked("bravo-deals.net", "2026-12-19 23:59"),
+    Site::Parked("charlie-store.io", "1999"),
+    Site::Injected,
+];
+
 struct Hit {
     site: usize,
     method: String,
@@ -92,7 +104,8 @@ fn respond(site: Site, method: &str, path: &str) -> (u16, Vec<(&'static str, &'s
             200,
             vec![("content-type", "text/plain")],
             "# BEGIN Cloudflare Managed content\nUser-agent: *\n\
-             Content-Signal: search=yes, ai-train=no, use=reference\nAllow: /\n\n\
+             Content-Signal: search=yes, ai-train=no, use=reference\nAllow: /\n\
+             Content-Usage: train-ai=n, search=y\n\n\
              User-agent: GPTBot\nDisallow: /\n# END Cloudflare Managed Content\n\
              License: https://example.com/rsl.xml\n"
                 .into(),
@@ -104,7 +117,7 @@ fn respond(site: Site, method: &str, path: &str) -> (u16, Vec<(&'static str, &'s
         ),
         // A redirect to the homepage is not an llms.txt.
         (Site::Parked(..), "/llms.txt") => (301, vec![("location", "/")], String::new()),
-        (Site::Open, "/") => (200, vec![("content-type", "text/html"), ("server", "nginx/1.25"), ("cf-ray", "1-SIN")], ARTICLE.into()),
+        (Site::Open, "/") => (200, vec![("content-type", "text/html"), ("server", "nginx/1.25"), ("cf-ray", "1-SIN"), ("content-usage", "train-ai=n")], ARTICLE.into()),
         (Site::Closed, "/robots.txt") => (200, vec![], "User-agent: *\nDisallow: /\n".into()),
         (Site::Paywall, "/") => (402, vec![("crawler-price", "USD 0.01")], "Payment required".into()),
         (Site::Throttled, "/") => (429, vec![("retry-after", "1")], "slow down".into()),
@@ -188,19 +201,150 @@ fn read_records(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// The streaming extractor gives v1's results on all nine fixture sites,
+/// however the body is cut into chunks.
+#[test]
+fn streaming_matches_v1_on_every_fixture() {
+    use crate::crawl::legacy_scan;
+    use crate::shingle::{fingerprint_page, fingerprint_stripped};
+    for site in SITES {
+        let (_, _, html) = respond(site, "GET", "/");
+        let old = legacy_scan::extract(&html);
+        for size in [1, 100, html.len().max(1)] {
+            let mut s = PageStream::new();
+            html.as_bytes().chunks(size).for_each(|c| s.push(c));
+            let new = s.finish();
+            assert_eq!(new.bytes, html.len());
+            assert_eq!((&new.content.title, &new.content.text), (&old.title, &old.text));
+            assert_eq!((&new.content.links, &new.content.meta), (&old.links, &old.meta));
+            assert_eq!(
+                fingerprint_stripped(&new.content.text, &new.stripped),
+                fingerprint_page(&old.text, &html),
+                "same near-duplicate fingerprint"
+            );
+            assert_eq!(new.injection.is_some(), matches!(site, Site::Injected));
+        }
+    }
+}
+
+// ---- Redirect hops ---------------------------------------------------------------
+
+/// A server on `ip` that answers every request with this status and headers,
+/// and counts them.
+async fn answering(ip: &str, status: u16, headers: String) -> (u16, Arc<AtomicU64>) {
+    let listener = TcpListener::bind((ip, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else { return };
+            let (headers, count) = (headers.clone(), Arc::clone(&count));
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf).await;
+                count.fetch_add(1, Ordering::SeqCst);
+                let r = format!("HTTP/1.1 {status} X\r\n{headers}Content-Length: 2\r\nConnection: close\r\n\r\nok");
+                let _ = conn.write_all(r.as_bytes()).await;
+                let _ = conn.shutdown().await;
+            });
+        }
+    });
+    (port, hits)
+}
+
+/// Fetch state whose DNS knows `names` and nothing else needs the network.
+fn fetcher(names: &[(&str, &str)], ip: IpLimits) -> Shared {
+    let mut cfg = CensusConfig::new("unused.csv", "unused");
+    cfg.ip = ip;
+    let dns = DnsCache::new(100, Duration::from_secs(1));
+    for (name, addr) in names {
+        // Seeded past the guard, as a public address would be.
+        dns.insert(name, Ok(vec![addr.parse().unwrap()].into()), None);
+    }
+    Shared::new(cfg, dns, DnsMode::System).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_targets_get_their_own_ip_limits() {
+    let (target, target_hits) = answering("127.0.0.2", 429, String::new()).await;
+    let (start, _) = answering("127.0.0.1", 301, format!("Location: http://target.test:{target}/\r\n")).await;
+    let (a, b): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
+    let limits = IpLimits {
+        max_inflight: 1,
+        delay: Duration::ZERO,
+        backoff_base: Duration::from_millis(250),
+        ..IpLimits::default()
+    };
+    let shared = Arc::new(fetcher(&[("start.test", "127.0.0.1"), ("target.test", "127.0.0.2")], limits));
+    let url = Url::parse(&format!("http://start.test:{start}/")).unwrap();
+
+    // The 429 came from the redirect target, so only it is backed off.
+    let home = shared.fetch_page(&url).await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((home.status, home.final_url.host_str()), (429, Some("target.test")));
+    assert_eq!(shared.ips.backoff_of(b), Duration::from_millis(250));
+    assert_eq!(shared.ips.backoff_of(a), Duration::ZERO);
+    assert_eq!(shared.ips.unique_ips(), 2);
+
+    // The next redirect to it waits that backoff out.
+    let t = Instant::now();
+    shared.fetch_page(&url).await.unwrap_or_else(|e| panic!("{e}"));
+    assert!(t.elapsed() >= Duration::from_millis(200), "{:?}", t.elapsed());
+
+    // And waits while the target's only slot is taken by someone else.
+    shared.ips.report(b, Some(200));
+    let busy = shared.ips.acquire(b).await;
+    let before = target_hits.load(Ordering::SeqCst);
+    let waiting = {
+        let (shared, url) = (Arc::clone(&shared), url.clone());
+        tokio::spawn(async move { shared.fetch_page(&url).await.map(|h| h.status) })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!waiting.is_finished());
+    assert_eq!(target_hits.load(Ordering::SeqCst), before, "no request while the slot is taken");
+    drop(busy);
+    assert_eq!(waiting.await.unwrap(), Ok(429));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirects_cannot_reach_private_addresses() {
+    let (secret, secret_hits) = answering("127.0.0.1", 200, String::new()).await;
+    // By literal address (which skips any resolver hook) and by name.
+    for target in [format!("http://127.0.0.1:{secret}/"), format!("http://[::1]:{secret}/"), format!("http://localhost:{secret}/")] {
+        let (start, _) = answering("127.0.0.1", 302, format!("Location: {target}\r\n")).await;
+        let shared = fetcher(&[("start.test", "127.0.0.1")], IpLimits::default());
+        let url = Url::parse(&format!("http://start.test:{start}/")).unwrap();
+        assert_eq!(shared.fetch_page(&url).await.err(), Some("blocked_ip"), "{target}");
+    }
+    assert_eq!(secret_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirect_loops_stop_at_the_limit() {
+    let (port, hits) = answering("127.0.0.1", 302, "Location: /again\r\n".into()).await;
+    let shared = fetcher(&[("loop.test", "127.0.0.1")], IpLimits { delay: Duration::ZERO, ..IpLimits::default() });
+    let url = Url::parse(&format!("http://loop.test:{port}/")).unwrap();
+    assert_eq!(shared.fetch(&url, 1024).await.err(), Some("too_many_redirects"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1 + shared.cfg.max_redirects as u64);
+}
+
+#[test]
+fn pooled_buffers_come_back_empty_and_small() {
+    let pool = BufPool::default();
+    {
+        let mut b = pool.take();
+        b.extend_from_slice(&vec![7; 4 * BUF_KEEP]);
+        let mut small = pool.take();
+        small.extend_from_slice(b"x");
+    }
+    let free = pool.free.lock().unwrap();
+    assert_eq!(free.len(), 2);
+    assert!(free.iter().all(|b| b.is_empty() && b.capacity() <= BUF_KEEP));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn end_to_end_census_resume_and_report() {
-    let sites = [
-        Site::Open,
-        Site::Closed,
-        Site::Paywall,
-        Site::Throttled,
-        Site::Wall,
-        Site::Parked("alpha-shop.com", "2025-01-03"),
-        Site::Parked("bravo-deals.net", "2026-12-19 23:59"),
-        Site::Parked("charlie-store.io", "1999"),
-        Site::Injected,
-    ];
+    let sites = SITES;
     let hits = Arc::new(Mutex::new(Vec::new()));
     let mut csv = String::from("rank,domain\n");
     for (i, site) in sites.iter().enumerate() {
@@ -226,6 +370,7 @@ async fn end_to_end_census_resume_and_report() {
     cfg.probe_llms_txt = true;
     cfg.progress = false;
     cfg.allow_private_addresses = true;
+    cfg.dns_mode = crate::politeness::upstream::DnsMode::System; // no public DNS in tests
     cfg.telemetry_every = Duration::from_millis(200);
     cfg.signer = Some(HttpSigner::new(ed25519_dalek::SigningKey::from_bytes(&[7; 32])));
 
@@ -250,6 +395,14 @@ async fn end_to_end_census_resume_and_report() {
     assert_eq!(open["content_signal"]["ai-train"], "no");
     assert_eq!(open["content_signal"]["use"], "reference");
     assert_eq!(open["cf_managed"], true);
+    assert_eq!(open["content_usage_robots"], json!({"train-ai": false, "search": true}));
+    assert_eq!(open["content_usage_header"], json!({"train-ai": false}));
+    assert_eq!(open["robots_soft_404"], false);
+    // Rank 9 answers /robots.txt with its HTML error page.
+    let soft = by_rank(9);
+    assert_eq!(soft["robots_soft_404"], true);
+    assert!(soft.get("bots_blocked").is_none());
+    assert_eq!(soft["home_status"], 200, "a soft 404 forbids nothing");
     assert_eq!(open["rsl_license"][0], "https://example.com/rsl.xml");
     assert!(open["bots_blocked"].as_array().unwrap().contains(&json!("GPTBot")));
     assert_eq!(open["llms_txt"], true);
@@ -296,6 +449,10 @@ async fn end_to_end_census_resume_and_report() {
     assert_eq!(summary["near_duplicates"]["clusters_size_3_plus"], 1);
     assert_eq!(summary["near_duplicates"]["domains_in_clusters_size_3_plus"], 3);
     assert_eq!(summary["prompt_injection"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["robots_txt"]["robots_soft_404"], 1);
+    assert_eq!(summary["robots_txt"]["files"], 2);
+    assert_eq!(summary["ai_blocking"]["selective_cloudflare_managed"], 1);
+    assert_eq!(summary["adoption"]["content_usage"]["header"], 1);
     assert_eq!(summary["adoption"]["content_signal"], 1);
     assert_eq!(summary["adoption"]["content_signal_with_use"], 1);
     assert_eq!(summary["adoption"]["http_402"]["crawler-price"], 1);

@@ -43,9 +43,13 @@
 
 pub mod classify;
 pub mod delta;
+pub mod injection;
+#[cfg(test)]
+pub(crate) mod legacy_scan;
 pub mod robots;
 pub mod scheduler;
 pub mod signing;
+pub mod stream;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -60,11 +64,12 @@ use url::Url;
 
 use crate::drum::{Drum, DrumConfig};
 use crate::url_norm::{normalize, resolve, NormalizedUrl};
-use classify::{classify_as, Classified, PageClass};
+use classify::{classify_page, Classified, PageClass};
 use delta::{same_content, simhash, DeltaStore, Validators};
 use robots::{RobotsCache, RobotsFetch, MAX_ROBOTS_BYTES};
 use scheduler::{Admit, BudgetConfig, Poll, Priority, Scheduler, Task};
 use signing::HttpSigner;
+use stream::{Page, PageStream};
 
 /// Which discovered links to follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +250,19 @@ fn request_headers(
     h
 }
 
+/// Extract a page from its response, reading at most `cap` bytes.
+async fn read_page(mut resp: reqwest::Response, cap: usize) -> Result<Page, reqwest::Error> {
+    let mut page = PageStream::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let room = cap - page.bytes();
+        page.push(&chunk[..chunk.len().min(room)]);
+        if page.bytes() >= cap {
+            break;
+        }
+    }
+    Ok(page.finish())
+}
+
 async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, reqwest::Error> {
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
@@ -351,7 +369,7 @@ async fn fetch(shared: Arc<Shared>, task: Task, prior: Option<Validators>) -> Re
     let outcome = match status {
         304 => Outcome::Page {
             status,
-            page: classify_as(304, &resp_headers, "", &cfg.product_token()),
+            page: Classified::unchanged(&resp_headers, &cfg.product_token()),
             etag: prior.as_ref().and_then(|p| p.etag.clone()),
             last_modified: prior.as_ref().and_then(|p| p.last_modified.clone()),
             links: Vec::new(),
@@ -369,11 +387,11 @@ async fn fetch(shared: Arc<Shared>, task: Task, prior: Option<Validators>) -> Re
             if !is_html {
                 Outcome::NotHtml
             } else {
-                match tokio::time::timeout(cfg.timeout, read_capped(resp, cfg.max_body_bytes)).await
+                match tokio::time::timeout(cfg.timeout, read_page(resp, cfg.max_body_bytes)).await
                 {
-                    Ok(Ok(body)) => {
-                        let html = String::from_utf8_lossy(&body);
-                        let page = classify_as(status, &resp_headers, &html, &cfg.product_token());
+                    Ok(Ok(page)) => {
+                        let page = classify_page(status, &resp_headers, &page, &cfg.product_token())
+                            .into_classified(page.content);
                         let base = page
                             .base
                             .as_deref()

@@ -10,6 +10,8 @@ license = "MIT OR Apache-2.0"
 url = "2.5"
 psl = "2"
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
+# Global allocator of the binary (feature `mimalloc`, off by default):
+mimalloc = { version = "0.1.52", default-features = false }
 # Benchmark-only (feature `bench-cc` of drum-frontier):
 flate2 = "1.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
@@ -19,6 +21,20 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "g
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 sha2 = "0.11"
 base64 = "0.23"
+lol_html = "3.0.3"
+aho-corasick = "1.1"
+# Census only (feature `census` of drum-frontier):
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "https-aws-lc-rs", "tls-aws-lc-rs", "rustls-platform-verifier"] }
+# Deep crawl only (feature `deep` of drum-frontier):
+fjall = "3.1.13"
+hdrhistogram = { version = "7.6", default-features = false }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = { version = "60.2", default-features = false }
+arrow-schema = { version = "60.2", default-features = false }
+# Raw Chrome DevTools Protocol (loopback only, so no TLS):
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+tower-service = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # Inspect API only (feature `serve` of drum-frontier):
 axum = "0.8"
 tokio-stream = "0.1"

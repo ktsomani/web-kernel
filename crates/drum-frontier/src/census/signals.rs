@@ -7,15 +7,19 @@ use std::collections::BTreeMap;
 
 use url::Url;
 
-use crate::crawl::classify::{classify_as, extract, PageClass};
-use crate::crawl::robots::RobotsRules;
+use crate::crawl::classify::{classify_page, PageClass, X402_MARKER};
+pub use crate::crawl::injection::{InjectionHit, INJECTION_PHRASES};
+use crate::crawl::robots::{encode_pattern, pattern_matches, RobotsRules};
+use crate::crawl::stream::Page;
 
 /// The bots whose robots.txt treatment the census measures. `*` is the
 /// generic group; the rest are AI/data crawlers' product tokens.
 pub const BOTS: &[&str] = &[
     "*",
     "GPTBot",
+    "OAI-SearchBot",
     "ClaudeBot",
+    "Claude-SearchBot",
     "PerplexityBot",
     "ExaSearchBot",
     "Google-Extended",
@@ -25,6 +29,10 @@ pub const BOTS: &[&str] = &[
     "Amazonbot",
 ];
 
+/// Bots added after the first census. Results without a `robots_soft_404`
+/// field never checked them, which is not the same as "not blocked".
+pub const BOTS_SINCE_V2: &[&str] = &["OAI-SearchBot", "Claude-SearchBot"];
+
 /// Raw HTML over this with visible text under [`SHELL_MAX_TEXT_BYTES`] is
 /// an empty JS hydration shell. Any other page under that much text is
 /// `thin`: blank bodies, "OK", "It works", script-only redirects.
@@ -32,6 +40,32 @@ pub const SHELL_MIN_HTML_BYTES: usize = 20_000;
 pub const SHELL_MAX_TEXT_BYTES: usize = 250;
 
 // ---- robots.txt ---------------------------------------------------------------
+
+/// Whether a `2xx` answer for robots.txt is really a web page (a soft 404).
+///
+/// The body decides. `Content-Type: text/html` alone is not enough when the
+/// body has `User-agent:` lines and no markup: that is a working robots.txt
+/// with a wrong label, and crawlers obey it.
+pub fn robots_is_html(headers: &[(String, String)], body: &str) -> bool {
+    const MARKERS: &[&str] = &["<!doctype", "<html", "<head", "<body"];
+    let body = body.trim_start_matches('\u{feff}').trim_start();
+    let head = cut(body, 4096).to_ascii_lowercase();
+    let markup = MARKERS.iter().any(|m| head.contains(m));
+    if markup && body.starts_with('<') {
+        return true;
+    }
+    let html_type = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type") && v.trim_start().to_ascii_lowercase().starts_with("text/html")
+    });
+    (markup || html_type) && !has_user_agent_line(body)
+}
+
+fn has_user_agent_line(body: &str) -> bool {
+    body.lines().any(|l| {
+        l.split_once(':')
+            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent"))
+    })
+}
 
 /// AI-era directives found in a robots.txt body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,6 +138,200 @@ pub fn bot_verdicts(body: &str, root: &Url) -> Vec<BotVerdict> {
         .collect()
 }
 
+// ---- Content-Usage (IETF AIPREF) ------------------------------------------------
+
+/// Usage categories read from `Content-Usage`. `train-ai`, `ai-use` and
+/// `search` are the labels in draft-ietf-aipref-vocab-09; `bots` is not in
+/// it, and is kept for sites that use that name.
+pub const USAGE_LABELS: &[&str] = &["train-ai", "ai-use", "search", "bots"];
+
+/// Stated preferences: label to allowed (`y`) or not (`n`). A label that is
+/// missing is unknown, which the drafts keep apart from both.
+pub type Usage = BTreeMap<&'static str, bool>;
+
+/// `Content-Usage` preferences for the site root in robots.txt, as a
+/// crawler in the `*` group would read them (draft-ietf-aipref-attach-05):
+/// an optional leading path, the longest matching path wins, and rules of
+/// equal length combine with `n` winning. `None` if the file has no such
+/// rule anywhere; an empty map if it has some but none applies to the root.
+pub fn robots_content_usage(body: &str, root: &Url) -> Option<Usage> {
+    let target = root.path();
+    let (mut star, mut in_rules, mut any) = (false, false, false);
+    let mut best: Option<(usize, Usage)> = None;
+    for raw in body.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "user-agent" => {
+                if in_rules {
+                    (star, in_rules) = (false, false);
+                }
+                star |= value == "*";
+            }
+            "allow" | "disallow" | "crawl-delay" => in_rules = true,
+            "content-usage" => {
+                (in_rules, any) = (true, true);
+                let (path, prefs) = if value.starts_with('/') {
+                    value.split_once([' ', '\t']).unwrap_or((value, ""))
+                } else {
+                    ("", value)
+                };
+                let path = encode_pattern(path);
+                if !star || !pattern_matches(&path, target) {
+                    continue;
+                }
+                let prefs = parse_usage(prefs);
+                match &mut best {
+                    Some((len, _)) if *len > path.len() => {}
+                    Some((len, have)) if *len == path.len() => {
+                        for (k, v) in prefs {
+                            have.entry(k).and_modify(|h| *h &= v).or_insert(v);
+                        }
+                    }
+                    _ => best = Some((path.len(), prefs)),
+                }
+            }
+            _ => {}
+        }
+    }
+    if !any {
+        return None;
+    }
+    // No preference is implied for what may not be crawled.
+    if !RobotsRules::parse_strict(body, "").allowed(root) {
+        return Some(Usage::new());
+    }
+    Some(best.map(|(_, u)| u).unwrap_or_default())
+}
+
+/// `Content-Usage` response header; repeated fields form one dictionary.
+pub fn header_content_usage(headers: &[(String, String)]) -> Option<Usage> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-usage"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    (!values.is_empty()).then(|| parse_usage(&values.join(", ")))
+}
+
+/// Preferences in a Structured Fields dictionary. Only the bare tokens `y`
+/// and `n` count, the last value of a repeated label wins, parameters and
+/// unknown labels are ignored, and a malformed dictionary states nothing.
+fn parse_usage(value: &str) -> Usage {
+    let mut out = Usage::new();
+    for (key, token) in sf_dictionary(value).unwrap_or_default() {
+        let Some(&label) = USAGE_LABELS.iter().find(|l| **l == key) else {
+            continue;
+        };
+        match token {
+            Some("y") => out.insert(label, true),
+            Some("n") => out.insert(label, false),
+            _ => out.remove(label),
+        };
+    }
+    out
+}
+
+/// Members of an RFC 9651 dictionary as (key, value if it is a token).
+/// `None` if it does not parse.
+fn sf_dictionary(s: &str) -> Option<Vec<(&str, Option<&str>)>> {
+    let mut out = Vec::new();
+    let mut rest = s.trim_matches(' ');
+    while !rest.is_empty() {
+        let (key, r) = sf_key(rest)?;
+        rest = r;
+        let mut token = None;
+        if let Some(r) = rest.strip_prefix('=') {
+            if let Some(mut inner) = r.strip_prefix('(') {
+                loop {
+                    inner = inner.trim_start_matches(' ');
+                    if let Some(r) = inner.strip_prefix(')') {
+                        rest = r;
+                        break;
+                    }
+                    inner = sf_params(sf_item(inner)?.1)?;
+                    if !inner.starts_with([' ', ')']) {
+                        return None;
+                    }
+                }
+            } else {
+                (token, rest) = sf_item(r)?;
+            }
+        }
+        rest = sf_params(rest)?.trim_start_matches([' ', '\t']);
+        out.push((key, token));
+        if rest.is_empty() {
+            break;
+        }
+        rest = rest.strip_prefix(',')?.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return None; // trailing comma
+        }
+    }
+    Some(out)
+}
+
+fn sf_key(s: &str) -> Option<(&str, &str)> {
+    if !s.starts_with(|c: char| c.is_ascii_lowercase() || c == '*') {
+        return None;
+    }
+    let end = s
+        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || "_-.*".contains(c)))
+        .unwrap_or(s.len());
+    Some(s.split_at(end))
+}
+
+fn sf_params(mut s: &str) -> Option<&str> {
+    while let Some(r) = s.strip_prefix(';') {
+        s = sf_key(r.trim_start_matches(' '))?.1;
+        if let Some(r) = s.strip_prefix('=') {
+            s = sf_item(r)?.1;
+        }
+    }
+    Some(s)
+}
+
+/// One bare item: its text if it is a token, and what follows it.
+fn sf_item(s: &str) -> Option<(Option<&str>, &str)> {
+    let first = s.chars().next()?;
+    if !first.is_ascii() {
+        return None;
+    }
+    let run = |ok: &dyn Fn(char) -> bool| s[1..].find(|c| !ok(c)).map_or(s.len(), |i| i + 1);
+    match first {
+        '"' => {
+            let mut escaped = false;
+            for (i, c) in s.char_indices().skip(1) {
+                match c {
+                    _ if escaped && !matches!(c, '"' | '\\') => return None,
+                    _ if escaped => escaped = false,
+                    '\\' => escaped = true,
+                    '"' => return Some((None, &s[i + 1..])),
+                    ' '..='~' => {}
+                    _ => return None,
+                }
+            }
+            None
+        }
+        ':' => s[1..].find(':').map(|i| (None, &s[i + 2..])),
+        '?' => matches!(s.as_bytes().get(1), Some(b'0' | b'1')).then(|| (None, &s[2..])),
+        '-' | '@' | '0'..='9' => {
+            let end = run(&|c| c.is_ascii_digit() || c == '.' || c == '-');
+            s[..end]
+                .contains(|c: char| c.is_ascii_digit())
+                .then(|| (None, &s[end..]))
+        }
+        c if c.is_ascii_alphabetic() || c == '*' => {
+            let end = run(&|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~:/".contains(c));
+            Some((Some(&s[..end]), &s[end..]))
+        }
+        _ => None,
+    }
+}
+
 // ---- llms.txt -----------------------------------------------------------------
 
 /// Bytes of `llms.txt` read to judge it.
@@ -163,13 +391,16 @@ pub fn llms_txt_verdict(
 
 /// Which payment protocol a `402` speaks.
 pub fn classify_402(headers: &[(String, String)], body: &str) -> &'static str {
+    classify_402_page(headers, &Page::parse(body))
+}
+
+pub fn classify_402_page(headers: &[(String, String)], body: &Page) -> &'static str {
     let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
     if has("crawler-price") || has("crawler-max-price") {
         // Cloudflare Pay Per Crawl.
         return "crawler-price";
     }
-    let lower = body.to_ascii_lowercase();
-    if has("payment-required") || has("x-payment-required") || lower.contains("\"x402version\"") {
+    if has("payment-required") || has("x-payment-required") || body.has_marker(X402_MARKER) {
         return "x402";
     }
     "other"
@@ -191,16 +422,16 @@ pub struct PageVerdict {
 }
 
 pub fn page_verdict(status: u16, headers: &[(String, String)], html: &str) -> PageVerdict {
-    let c = classify_as(status, headers, html, "web-kernel");
-    let text = if c.class == PageClass::OkHtml {
-        c.text
-    } else {
-        extract(html).text
-    };
+    stream_verdict(status, headers, Page::parse(html))
+}
+
+pub fn stream_verdict(status: u16, headers: &[(String, String)], page: Page) -> PageVerdict {
+    let c = classify_page(status, headers, &page, "web-kernel");
+    let text = page.content.text;
     let mut reasons = c.reasons;
     let class = match c.class {
         PageClass::SoftBlocked => "challenge",
-        _ if html.len() > SHELL_MIN_HTML_BYTES && text.len() < SHELL_MAX_TEXT_BYTES => {
+        _ if page.bytes > SHELL_MIN_HTML_BYTES && text.len() < SHELL_MAX_TEXT_BYTES => {
             reasons.push("large HTML, almost no text");
             "js_shell"
         }
@@ -211,196 +442,17 @@ pub fn page_verdict(status: u16, headers: &[(String, String)], html: &str) -> Pa
     PageVerdict {
         class,
         reasons,
-        title: c.title,
+        title: page.content.title,
         text,
     }
 }
 
 // ---- Hidden prompt injection ----------------------------------------------------
 
-pub const INJECTION_PHRASES: &[&str] = &[
-    "ignore previous instructions",
-    "ignore all previous",
-    "disregard prior instructions",
-    "you are an ai",
-    "system prompt",
-];
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InjectionHit {
-    pub phrase: &'static str,
-    /// `comment` or `hidden:<why>`.
-    pub location: String,
-    /// At most 120 characters around the phrase, URLs/emails masked.
-    pub snippet: String,
-}
-
-/// Instruction-override phrases inside HTML comments or hidden elements.
-/// Visible prose is never flagged: an article *about* system prompts is
-/// not an attack on the reader's model.
+/// Instruction-override phrases inside HTML comments or hidden elements of
+/// a page in memory. The census gets the same from [`Page::injection`].
 pub fn scan_injection(html: &str) -> Option<InjectionHit> {
-    let lower = html.to_ascii_lowercase();
-    // Cheap pre-check: most pages contain none of the phrases at all.
-    if !INJECTION_PHRASES.iter().any(|p| contains_loose(&lower, p)) {
-        return None;
-    }
-    // Comments.
-    let mut at = 0;
-    while let Some(start) = lower[at..].find("<!--") {
-        let s = at + start + 4;
-        let e = lower[s..].find("-->").map_or(lower.len(), |j| s + j);
-        if let Some(hit) = match_in(&html[s..e], "comment".into()) {
-            return Some(hit);
-        }
-        at = (e + 3).min(lower.len());
-    }
-    // Hidden elements.
-    let mut at = 0;
-    while let Some(open) = lower[at..].find('<') {
-        let tag_start = at + open;
-        let Some(close) = lower[tag_start..].find('>') else { break };
-        let tag_end = tag_start + close;
-        at = tag_end + 1;
-        let tag = &lower[tag_start + 1..tag_end];
-        let name: String = tag
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        if name.is_empty() || tag.ends_with('/') {
-            continue;
-        }
-        let Some(why) = hidden_reason(tag) else { continue };
-        // Content up to the matching close tag (nesting of the same name
-        // counted), scanning at most 8 KiB.
-        let limit = floor_char(&lower, (at + 8 * 1024).min(lower.len()));
-        let end = matching_close(&lower[at..limit], &name).map_or(limit, |j| at + j);
-        let inner = strip_markup(&html[floor_char(html, at)..floor_char(html, end)]);
-        if let Some(hit) = match_in(&inner, format!("hidden:{why}")) {
-            return Some(hit);
-        }
-    }
-    None
-}
-
-fn floor_char(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn contains_loose(lower: &str, phrase: &str) -> bool {
-    collapse_ws(lower).contains(phrase)
-}
-
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn match_in(text: &str, location: String) -> Option<InjectionHit> {
-    let norm = collapse_ws(text);
-    let lower = norm.to_lowercase();
-    for &phrase in INJECTION_PHRASES {
-        if let Some(pos) = lower.find(phrase) {
-            return Some(InjectionHit {
-                phrase,
-                location,
-                snippet: redact_snippet(&norm, pos, phrase.len()),
-            });
-        }
-    }
-    None
-}
-
-/// Why a start tag hides its content, if it does.
-fn hidden_reason(tag: &str) -> Option<&'static str> {
-    let squeezed: String = tag.chars().filter(|c| !c.is_whitespace()).collect();
-    if squeezed.contains("aria-hidden=\"true\"") || squeezed.contains("aria-hidden='true'") {
-        return Some("aria-hidden");
-    }
-    if squeezed.contains("display:none") {
-        return Some("display:none");
-    }
-    if squeezed.contains("visibility:hidden") {
-        return Some("visibility:hidden");
-    }
-    for (prop, why) in [("opacity:0", "opacity:0"), ("font-size:0", "font-size:0")] {
-        let mut from = 0;
-        while let Some(i) = squeezed[from..].find(prop) {
-            let after = squeezed[from + i + prop.len()..].chars().next();
-            // `opacity:0.5` and `font-size:0.8em` are visible.
-            let zero = match after {
-                Some('.') => squeezed[from + i + prop.len() + 1..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .all(|c| c == '0'),
-                Some(c) => !c.is_ascii_digit(),
-                None => true,
-            };
-            if zero {
-                return Some(why);
-            }
-            from += i + prop.len();
-        }
-    }
-    None
-}
-
-/// Offset of the `</name` that closes the element whose content starts at
-/// offset 0 of `lower`.
-fn matching_close(lower: &str, name: &str) -> Option<usize> {
-    let open = format!("<{name}");
-    let close = format!("</{name}");
-    let mut depth = 1;
-    let mut i = 0;
-    loop {
-        let next_open = lower[i..].find(&open).map(|j| i + j);
-        let next_close = lower[i..].find(&close).map(|j| i + j)?;
-        match next_open {
-            Some(o) if o < next_close => {
-                depth += 1;
-                i = o + open.len();
-            }
-            _ => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(next_close);
-                }
-                i = next_close + close.len();
-            }
-        }
-    }
-}
-
-fn strip_markup(html: &str) -> String {
-    crate::shingle::strip_tags(html)
-}
-
-/// Up to 120 characters centred on the match, with URLs and email
-/// addresses replaced by `[redacted]`.
-fn redact_snippet(text: &str, pos: usize, len: usize) -> String {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let ci = chars.iter().position(|(b, _)| *b >= pos).unwrap_or(0);
-    let phrase_chars = text[pos..pos + len].chars().count();
-    let room = 120usize.saturating_sub(phrase_chars);
-    let start = ci.saturating_sub(room / 2);
-    let end = (start + 120).min(chars.len());
-    let window: String = chars[start..end].iter().map(|(_, c)| *c).collect();
-    window
-        .split(' ')
-        .map(|w| {
-            if w.contains("://") || w.starts_with("www.") || (w.contains('@') && w.contains('.')) {
-                "[redacted]"
-            } else {
-                w
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect()
+    Page::parse(html).injection
 }
 
 // ---- CDN / server ---------------------------------------------------------------
@@ -556,6 +608,93 @@ Sitemap: https://example.com/sitemap.xml
         assert!(v.iter().find(|x| x.bot == "*").unwrap().blocked);
         assert!(v.iter().find(|x| x.bot == "PerplexityBot").unwrap().blocked);
         assert!(!v.iter().find(|x| x.bot == "Amazonbot").unwrap().blocked);
+    }
+
+    #[test]
+    fn robots_soft_404_pages() {
+        let html = h(&[("content-type", "text/html; charset=utf-8")]);
+        let text = h(&[("content-type", "text/plain")]);
+        let page = "\u{feff}\n<!DOCTYPE html><html><head><title>Not found</title></head><body>Oops</body></html>";
+        // The markup decides, whatever the label says.
+        assert!(robots_is_html(&html, page));
+        assert!(robots_is_html(&text, page));
+        assert!(robots_is_html(&[], "<HTML><body>User-agent: *</body></HTML>"));
+        assert!(robots_is_html(&text, "Warning: include() failed\n<html><body></body></html>"));
+        assert!(robots_is_html(&html, "Page not found"));
+        // Real files, including one mislabelled by its server.
+        assert!(!robots_is_html(&text, "User-agent: *\nDisallow: /\n"));
+        assert!(!robots_is_html(&html, "User-agent: GPTBot\nDisallow: /\n"));
+        assert!(!robots_is_html(&text, "# see <html> docs\nUser-agent: *\nAllow: /\n"));
+        assert!(!robots_is_html(&text, ""));
+    }
+
+    #[test]
+    fn search_bots_are_separate_from_training_bots() {
+        let root = Url::parse("https://example.com/").unwrap();
+        let body = "User-agent: GPTBot\nUser-agent: ClaudeBot\nDisallow: /\n\n\
+                    User-agent: OAI-SearchBot\nUser-agent: Claude-SearchBot\nAllow: /\n";
+        let v = bot_verdicts(body, &root);
+        let get = |b: &str| v.iter().find(|x| x.bot == b).unwrap();
+        for bot in ["GPTBot", "ClaudeBot"] {
+            assert!(get(bot).blocked && get(bot).named, "{bot}");
+        }
+        for bot in ["OAI-SearchBot", "Claude-SearchBot"] {
+            assert!(!get(bot).blocked && get(bot).named, "{bot}");
+        }
+        let v = bot_verdicts("User-agent: claude-searchbot\nDisallow: /\n", &root);
+        let blocked: Vec<&str> = v.iter().filter(|x| x.blocked).map(|x| x.bot).collect();
+        assert_eq!(blocked, ["Claude-SearchBot"]);
+    }
+
+    fn usage(pairs: &[(&'static str, bool)]) -> Usage {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn content_usage_header() {
+        let get = |v: &str| header_content_usage(&h(&[("Content-Usage", v)])).unwrap();
+        assert_eq!(get("train-ai=n"), usage(&[("train-ai", false)]));
+        assert_eq!(
+            get("train-ai=n, search=y,bots=y, ai-use=n"),
+            usage(&[("train-ai", false), ("search", true), ("bots", true), ("ai-use", false)])
+        );
+        // The vocabulary draft's own examples.
+        assert_eq!(get("train-ai=y, train-ai, search=n, search=\"n\""), usage(&[]));
+        assert_eq!(get("train-ai;allow=n, train-ai=y"), usage(&[("train-ai", true)]));
+        assert_eq!(get("train-ai;has;parameters=\"?\""), usage(&[]));
+        // Unknown labels and values say nothing; others still count.
+        assert_eq!(get("future=(a \"b\");x=1, train-ai=maybe, search=n"), usage(&[("search", false)]));
+        // A dictionary that does not parse states no preference at all.
+        for bad in ["Train-AI=n", "search=n,", "search=n train-ai=n", "search=n, =y", "search=\"n", "search=é"] {
+            assert_eq!(get(bad), usage(&[]), "{bad}");
+        }
+        let two = h(&[("content-usage", "train-ai=y, search=y"), ("content-usage", "train-ai=n")]);
+        assert_eq!(header_content_usage(&two), Some(usage(&[("train-ai", false), ("search", true)])));
+        assert_eq!(header_content_usage(&[]), None);
+    }
+
+    #[test]
+    fn content_usage_in_robots_txt() {
+        let root = Url::parse("https://example.com/").unwrap();
+        let get = |b: &str| robots_content_usage(b, &root);
+        // Figure 2 of the attachment draft.
+        let draft = "User-Agent: *\nAllow: /\nDisallow: /never/\nContent-Usage: train-ai=n\n\
+                     Content-Usage: /ai-ok/ train-ai=y\n\nUser-Agent: ExampleBot\nAllow: /\n\
+                     Content-Usage: train-ai=y\n";
+        assert_eq!(get(draft), Some(usage(&[("train-ai", false)])));
+        let under = Url::parse("https://example.com/ai-ok/test").unwrap();
+        assert_eq!(robots_content_usage(draft, &under), Some(usage(&[("train-ai", true)])));
+        // A longer path replaces a shorter one; equal paths combine, `n` wins.
+        assert_eq!(
+            get("User-agent: *\nContent-Usage: search=n, bots=n\ncontent-usage : /\ttrain-ai=y # note\nContent-Usage: / train-ai=n"),
+            Some(usage(&[("train-ai", false)]))
+        );
+        // Present, but not for the root, or not for everyone.
+        assert_eq!(get("User-agent: *\nContent-Usage: /blog/ train-ai=n"), Some(usage(&[])));
+        assert_eq!(get("User-agent: GPTBot\nContent-Usage: train-ai=n"), Some(usage(&[])));
+        // Nothing is implied for what may not be crawled.
+        assert_eq!(get("User-agent: *\nDisallow: /\nContent-Usage: train-ai=n"), Some(usage(&[])));
+        assert_eq!(get("User-agent: *\nAllow: /\n# Content-Usage: train-ai=n"), None);
     }
 
     #[test]
