@@ -336,6 +336,12 @@ impl DnsCache {
         self.len() == 0
     }
 
+    /// Whether [`lookup`](Self::lookup) would answer without asking anyone.
+    pub fn is_cached(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host.parse::<IpAddr>().is_ok() || self.cached(&host).is_some()
+    }
+
     fn cached(&self, host: &str) -> Option<Answer> {
         let inner = self.inner.lock().unwrap();
         let e = inner.map.get(host)?;

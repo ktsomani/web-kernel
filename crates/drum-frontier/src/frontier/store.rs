@@ -9,6 +9,7 @@
 //! | `hosts`   | host id | name, domain, when it may next be asked |
 //! | `domains` | domain id | budget, referrers, recent page sketches |
 //! | `meta`    | URL id | URL, validators and content hash of the last fetch |
+//! | `outbox`  | sequence | output records not yet safely in a file |
 //! | `state`   | name | counters |
 //!
 //! Every step of the crawl is one atomic batch over these keyspaces.
@@ -37,6 +38,7 @@ pub(super) struct Store {
     pub hosts: Keyspace,
     pub domains: Keyspace,
     pub meta: Keyspace,
+    pub outbox: Keyspace,
     pub state: Keyspace,
 }
 
@@ -62,6 +64,7 @@ impl Store {
             hosts: keyspace("hosts")?,
             domains: keyspace("domains")?,
             meta: keyspace("meta")?,
+            outbox: keyspace("outbox")?,
             state: keyspace("state")?,
             db,
         })

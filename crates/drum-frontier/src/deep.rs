@@ -5,14 +5,21 @@
 //!  seeds ─► Frontier ─► next(): robots.txt, sitemap or page ─► task: one request
 //!              ▲                                                     │
 //!              │   one step: finish lease + offer links + budgets    ▼
-//!              └────────── + output length, in one atomic write ◄─ result ─► pages.jsonl
+//!              └────────── + output record, in one atomic write ◄─ result
+//!                                     │
+//!                                     └─► writer thread ─► Parquet, WARC, JSON lines
 //! ```
 //!
-//! One coordinator owns the frontier and the output file; tasks only do
-//! network I/O. The length of `pages.jsonl` is committed in the same atomic
-//! write as the step that produced the line, and a longer file is cut back
-//! on start. A crash at any point therefore neither loses a page nor writes
-//! one twice.
+//! One coordinator owns the frontier; tasks only do network I/O, and a
+//! writer thread the output (see [`sink`](crate::sink)). Each output record
+//! is committed in the same atomic write as the step that produced it and
+//! kept until a file holding it is on disk, so a crash at any point neither
+//! loses a page nor writes one twice.
+//!
+//! With JavaScript rendering on, a page that is only a script shell is
+//! rendered in headless Chromium (see [`js_tier`](crate::js_tier)) before
+//! it is recorded, within a budget per domain. It keeps its host's turn
+//! meanwhile. Bot challenges are never sent there.
 //!
 //! Politeness: one request at a time per host, then the larger of one
 //! second and its `Crawl-delay`; a limit per IP address across hosts; hosts
@@ -28,23 +35,21 @@
 //! then sends one request at a time until one is answered. An outage thus
 //! neither burns tries nor gives up on healthy hosts.
 
-use std::collections::VecDeque;
-use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::io::{self, Seek, SeekFrom, Write};
-use std::net::SocketAddr;
+use std::io::{self, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use reqwest::redirect::Policy;
+use flate2::write::MultiGzDecoder;
 use serde_json::{json, Map, Value};
 use tokio::task::{AbortHandle, JoinError, JoinSet};
 use url::Url;
 
-use crate::census::{error_kind, open_dns};
-use crate::crawl::classify::{classify_page, PageClass};
+use crate::census::open_dns;
+use crate::crawl::classify::{classify_page, PageClass, TINY_TEXT_CHARS};
 use crate::crawl::robots::{RobotsRules, MAX_ROBOTS_BYTES};
 use crate::crawl::signing::HttpSigner;
 use crate::crawl::stream::{Page, PageStream};
@@ -53,12 +58,16 @@ use crate::frontier::{
     rules, unix_ms, Entry, Frontier, FrontierConfig, FrontierStats, Meta, Offer, SlotId, Source,
     Turn,
 };
+use crate::http::{HttpClient, Sockets, Timing};
+use crate::js_tier::{JsConfig, JsTier, PAGE_DEADLINE};
 use crate::politeness::upstream::DnsMode;
-use crate::politeness::{CachedResolver, DnsCache, IpLimiter, IpLimits, IpPermit};
+use crate::politeness::{DnsCache, IpLimiter, IpLimits, IpPermit};
 use crate::shingle::fingerprint_stripped;
+use crate::sink::{warc, Ack, OutFormat, Position, Record, Sink};
+use crate::telemetry::{Latencies, Snapshot};
 use crate::url_norm::{normalize, resolve, NormalizedUrl};
 
-pub const PAGES_FILE: &str = "pages.jsonl";
+mod ai;
 
 #[derive(Debug, Clone)]
 pub struct DeepConfig {
@@ -88,8 +97,19 @@ pub struct DeepConfig {
     pub max_body_bytes: usize,
     /// How long to wait for running requests after a stop signal.
     pub drain: Duration,
-    /// Print a live progress line to stderr.
+    /// Print telemetry to stderr every five seconds.
     pub progress: bool,
+    pub out_format: OutFormat,
+    /// Render JavaScript shells in headless Chromium, if there is one.
+    pub js_fallback: bool,
+    /// Renderings per registrable domain and crawl.
+    pub max_js_per_domain: u32,
+    /// Browser processes.
+    pub js_workers: usize,
+    /// The browser to use; looked for when not given.
+    pub chrome: Option<PathBuf>,
+    /// Memory in use, for telemetry.
+    pub rss_now: fn() -> Option<u64>,
     /// Accept loopback addresses. For tests; not on the command line.
     pub allow_private_addresses: bool,
 }
@@ -118,13 +138,19 @@ impl DeepConfig {
             max_body_bytes: 1 << 20,
             drain: Duration::from_secs(10),
             progress: true,
+            out_format: OutFormat::default(),
+            js_fallback: false,
+            max_js_per_domain: 10,
+            js_workers: 2,
+            chrome: None,
+            rss_now: || None,
             allow_private_addresses: false,
         }
     }
 }
 
 /// What one run did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DeepStats {
     pub generation: u64,
     pub page_requests: u64,
@@ -135,7 +161,14 @@ pub struct DeepStats {
     pub redirects: u64,
     pub near_duplicates: u64,
     pub canonical_duplicates: u64,
+    /// Script shells recorded as such: not rendered, or no better for it.
     pub needs_js: u64,
+    /// Pages rendered, and of these the ones that then had real text.
+    pub js_rendered: u64,
+    pub js_rescued: u64,
+    pub js_failed: u64,
+    pub js_over_budget: u64,
+    pub conditional_requests: u64,
     pub soft_blocked: u64,
     pub http_errors: u64,
     pub fetch_errors: u64,
@@ -146,6 +179,8 @@ pub struct DeepStats {
     /// Pauses because our own network was down.
     pub network_pauses: u64,
     pub frontier: FrontierStats,
+    /// Telemetry at the end of the run.
+    pub last: Snapshot,
 }
 
 /// Links taken from one page.
@@ -162,47 +197,110 @@ const ROBOTS_TTL: Duration = Duration::from_secs(24 * 3600);
 const MAX_RETRY_AFTER: u64 = 600;
 const OFFLINE_PAUSE: Duration = Duration::from_secs(5);
 const MAX_OFFLINE_PAUSE: Duration = Duration::from_secs(60);
+/// Hosts asking for a longer pause than this are not rendered: the page is
+/// a second visit, and its turn would take too long.
+const MAX_RENDER_WAIT: Duration = Duration::from_secs(20);
 /// Servers to try when checking whether we are online.
 const KNOWN_GOOD: usize = 8;
 
 // ---- Network ---------------------------------------------------------------------
 
 struct Net {
-    client: reqwest::Client,
+    http: HttpClient,
     dns: Arc<DnsCache>,
     ips: IpLimiter,
     user_agent: String,
     signer: Option<HttpSigner>,
     max_body_bytes: usize,
+    /// Keep whole exchanges for WARC.
+    warc: bool,
+    latencies: Arc<Mutex<Latencies>>,
     /// When a server last answered, and some that did.
     answered: Mutex<(Option<Instant>, VecDeque<SocketAddr>)>,
     /// The last online check: when, and its result. One at a time.
     checked: tokio::sync::Mutex<Option<(Instant, bool)>>,
 }
 
+/// Times one request and puts it in the histograms when it is over.
+struct Meter {
+    timing: Timing,
+    start: Instant,
+    latencies: Arc<Mutex<Latencies>>,
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.timing.total = self.timing.dns + self.start.elapsed();
+        self.latencies.lock().unwrap().record(&self.timing);
+    }
+}
+
 /// A response whose body is still to be read; holds its address's slot.
 struct Response {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: reqwest::Response,
+    inner: crate::http::Response,
+    ip: IpAddr,
+    sent: Vec<(String, String)>,
+    at_ms: u64,
+    meter: Meter,
     _permit: IpPermit,
+}
+
+/// What reading a body left behind.
+struct Raw {
+    /// The first [`warc::MAX_BODY`] bytes as sent, if asked for.
+    bytes: Vec<u8>,
+    whole: bool,
 }
 
 impl Response {
     fn header(&self, name: &str) -> Option<&str> {
-        header(&self.headers, name)
+        header(&self.inner.headers, name)
     }
 
-    /// Read up to `cap` bytes while `sink` returns `true`.
-    async fn read(mut self, cap: usize, mut sink: impl FnMut(&[u8]) -> bool) {
+    /// Pass up to `cap` decoded bytes to `sink` while it returns `true`.
+    async fn read(
+        &mut self,
+        cap: usize,
+        keep_raw: bool,
+        mut sink: impl FnMut(&[u8]) -> bool,
+    ) -> Raw {
+        let gzip = self
+            .header("content-encoding")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        let mut gz = gzip.then(|| MultiGzDecoder::new(Vec::new()));
+        let mut raw = Raw {
+            bytes: Vec::new(),
+            whole: true,
+        };
         let mut room = cap;
-        while let Ok(Some(chunk)) = self.body.chunk().await {
-            let n = chunk.len().min(room);
+        let mut give = |data: &[u8]| {
+            let n = data.len().min(room);
             room -= n;
-            if !sink(&chunk[..n]) || room == 0 {
-                break;
+            (n == 0 || sink(&data[..n])) && room > 0
+        };
+        'body: while let Some(chunk) = self.inner.chunk().await {
+            if keep_raw {
+                let n = chunk.len().min(warc::MAX_BODY - raw.bytes.len());
+                raw.bytes.extend_from_slice(&chunk[..n]);
+                raw.whole &= n == chunk.len();
+            }
+            // Small pieces: a compression bomb must not get far past `cap`.
+            for piece in chunk.chunks(4_096) {
+                let more = match &mut gz {
+                    None => give(piece),
+                    Some(gz) => gz.write_all(piece).is_ok() && give(&std::mem::take(gz.get_mut())),
+                };
+                if !more {
+                    raw.whole = false;
+                    break 'body;
+                }
             }
         }
+        if let Some(gz) = gz.as_mut().filter(|_| raw.whole) {
+            let _ = gz.try_finish();
+            give(&std::mem::take(gz.get_mut()));
+        }
+        raw
     }
 }
 
@@ -219,10 +317,26 @@ struct Got {
     headers: Vec<(String, String)>,
     /// Set for `2xx` HTML.
     page: Option<Box<Page>>,
+    timing: Timing,
+    /// WARC records of the exchange, if wanted.
+    warc: Vec<u8>,
+    /// `page` is the rendered one, or why rendering failed.
+    rendered: Option<Result<(), &'static str>>,
+}
+
+impl Got {
+    fn tier(&self) -> &'static str {
+        if self.rendered == Some(Ok(())) {
+            "cdp"
+        } else {
+            "http"
+        }
+    }
 }
 
 enum RobotsAnswer {
-    Body(String),
+    /// The file, and what it says about AI.
+    Body(String, Vec<String>),
     /// A `4xx`: no restrictions.
     Missing,
     /// Network error, `429` or `5xx`: assume everything is disallowed.
@@ -243,7 +357,10 @@ impl Net {
     async fn get(&self, url: &Url, extra: Vec<(String, String)>) -> Result<Response, &'static str> {
         let host = url.host_str().ok_or("error")?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
+        let dns_cached = self.dns.is_cached(host);
+        let asked = Instant::now();
         let ip = self.dns.lookup(host).await.map_err(|e| e.label())?[0];
+        let dns = asked.elapsed();
         let permit = self.ips.acquire(ip).await;
         let mut headers = vec![
             ("user-agent".to_owned(), self.user_agent.clone()),
@@ -251,6 +368,7 @@ impl Net {
                 "accept".to_owned(),
                 "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5".to_owned(),
             ),
+            ("accept-encoding".to_owned(), "gzip".to_owned()),
         ];
         headers.extend(extra);
         if let Some(signer) = &self.signer {
@@ -259,18 +377,15 @@ impl Net {
                 Err(e) => eprintln!("warning: not signing {url}: {e}"),
             }
         }
-        let mut req = self.client.get(url.as_str());
-        for (k, v) in &headers {
-            req = req.header(k, v);
-        }
-        let resp = match req.send().await {
+        let (start, at_ms) = (Instant::now(), unix_ms());
+        let resp = match self.http.get(url, &headers).await {
             Ok(r) => r,
-            Err(e) => {
+            Err(kind) => {
                 self.ips.report(ip, None);
-                return Err(error_kind(&e));
+                return Err(kind);
             }
         };
-        let status = resp.status().as_u16();
+        let status = resp.status;
         self.ips.report(ip, Some(status));
         if let Some(port) = url.port_or_known_default() {
             let mut a = self.answered.lock().unwrap();
@@ -283,14 +398,21 @@ impl Net {
                 }
             }
         }
+        let meter = Meter {
+            timing: Timing {
+                dns,
+                dns_cached,
+                ..resp.timing
+            },
+            start,
+            latencies: Arc::clone(&self.latencies),
+        };
         Ok(Response {
-            status,
-            headers: resp
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
-                .collect(),
-            body: resp,
+            ip: resp.peer.unwrap_or(ip),
+            inner: resp,
+            sent: headers,
+            at_ms,
+            meter,
             _permit: permit,
         })
     }
@@ -339,26 +461,59 @@ impl Net {
             extra.extend(m.etag.map(|v| ("if-none-match".to_owned(), v)));
             extra.extend(m.last_modified.map(|v| ("if-modified-since".to_owned(), v)));
         }
-        let resp = self.get(&url, extra).await?;
-        let (status, headers) = (resp.status, resp.headers.clone());
+        let mut resp = self.get(&url, extra).await?;
+        let status = resp.inner.status;
         let html = resp
             .header("content-type")
             .is_none_or(|t| t.to_ascii_lowercase().contains("html"));
-        let page = if (200..300).contains(&status) && html {
+        let wanted = (200..300).contains(&status) && html;
+        let mut raw = Raw {
+            bytes: Vec::new(),
+            whole: true,
+        };
+        let page = if wanted {
             let mut stream = PageStream::new();
-            resp.read(self.max_body_bytes, |chunk| {
-                stream.push(chunk);
-                true
-            })
-            .await;
+            raw = resp
+                .read(self.max_body_bytes, self.warc, |chunk| {
+                    stream.push(chunk);
+                    true
+                })
+                .await;
             Some(Box::new(stream.finish()))
         } else {
+            if self.warc && html {
+                raw = resp.read(warc::MAX_BODY, true, |_| true).await;
+            }
             None
+        };
+        // The meter stops here; its copy says how long it took.
+        let mut timing = resp.meter.timing;
+        timing.total = timing.dns + resp.meter.start.elapsed();
+        let warc = if self.warc {
+            warc::exchange(&warc::Exchange {
+                url: &url,
+                ip: resp.ip,
+                at_ms: resp.at_ms,
+                request_headers: &resp.sent,
+                status,
+                response_headers: &resp.inner.headers,
+                body: &raw.bytes,
+                body_is: match (html, raw.whole) {
+                    (false, _) => warc::Body::Skipped,
+                    (true, true) => warc::Body::Whole,
+                    (true, false) => warc::Body::Cut,
+                },
+            })
+        } else {
+            Vec::new()
         };
         Ok(Got {
             status,
-            headers,
+            headers: std::mem::take(&mut resp.inner.headers),
             page,
+            timing,
+            warc,
+            rendered: None,
         })
     }
 
@@ -368,18 +523,20 @@ impl Net {
             return RobotsAnswer::Unreachable;
         };
         for _ in 0..=MAX_REDIRECTS {
-            let Ok(resp) = self.get(&url, Vec::new()).await else {
+            let Ok(mut resp) = self.get(&url, Vec::new()).await else {
                 return RobotsAnswer::Unreachable;
             };
-            match resp.status {
+            match resp.inner.status {
                 200..=299 => {
                     let mut body = Vec::new();
-                    resp.read(MAX_ROBOTS_BYTES, |c| {
+                    resp.read(MAX_ROBOTS_BYTES, false, |c| {
                         body.extend_from_slice(c);
                         true
                     })
                     .await;
-                    return RobotsAnswer::Body(String::from_utf8_lossy(&body).into_owned());
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    let signals = ai::in_robots(&body, &url);
+                    return RobotsAnswer::Body(body, signals);
                 }
                 300..=399 => match resp.header("location").and_then(|l| url.join(l).ok()) {
                     Some(next) if matches!(next.scheme(), "http" | "https") => url = next,
@@ -396,51 +553,40 @@ impl Net {
 
     async fn sitemap(&self, url: &str) -> Result<Sitemap, &'static str> {
         let url = Url::parse(url).map_err(|_| "error")?;
-        let resp = self.get(&url, Vec::new()).await?;
-        match resp.status {
+        let mut resp = self.get(&url, Vec::new()).await?;
+        match resp.inner.status {
             200..=299 => {}
             429 | 500..=599 => return Err("unavailable"),
             _ => return Ok(Sitemap::default()),
         }
         let mut reader = SitemapReader::default();
         // The reader caps decompressed bytes; this caps compressed ones.
-        resp.read(crate::frontier::sitemap::MAX_BYTES, |c| reader.push(c))
-            .await;
+        resp.read(crate::frontier::sitemap::MAX_BYTES, false, |c| {
+            reader.push(c)
+        })
+        .await;
         Ok(reader.finish())
     }
 }
 
 // ---- Output ----------------------------------------------------------------------
 
-/// `pages.jsonl`, whose committed length lives in the frontier.
-struct Output {
-    file: File,
-    len: u64,
+/// The saved counters that make up a [`Position`].
+const POSITION: [&str; 4] = ["pages_len", "parquet_files", "warc_file", "warc_len"];
+
+fn position(f: &Frontier) -> io::Result<Position> {
+    let [a, b, c, d] = POSITION.map(|n| f.counter(n));
+    Ok(Position {
+        jsonl_bytes: a?,
+        parquet_files: b?,
+        warc_file: c?,
+        warc_bytes: d?,
+    })
 }
 
-const PAGES_LEN: &str = "pages_len";
-
-impl Output {
-    fn open(cfg: &DeepConfig, frontier: &Frontier) -> io::Result<Output> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(cfg.state_dir.join(PAGES_FILE))?;
-        // Lines past the committed length belong to steps that never
-        // happened. A shorter file means someone moved the old one away.
-        let len = frontier.counter(PAGES_LEN)?.min(file.metadata()?.len());
-        file.set_len(len)?;
-        file.seek(SeekFrom::End(0))?;
-        Ok(Output { file, len })
-    }
-
-    fn write(&mut self, line: Map<String, Value>) -> io::Result<()> {
-        let line = format!("{}\n", Value::Object(line));
-        self.file.write_all(line.as_bytes())?;
-        self.len += line.len() as u64;
-        Ok(())
-    }
+/// Milliseconds with two decimals.
+fn ms(d: Duration) -> f64 {
+    (d.as_secs_f64() * 100_000.0).round() / 100.0
 }
 
 // ---- Coordinator -----------------------------------------------------------------
@@ -458,7 +604,20 @@ struct Crawler {
     token: String,
     net: Arc<Net>,
     frontier: Frontier,
-    out: Output,
+    /// `None` once finished.
+    sink: Option<Sink>,
+    /// Committed records on their way to the writer. While there are any,
+    /// the disk is behind and no new request starts.
+    backlog: VecDeque<(u64, Record)>,
+    /// The last record made, and the last one safely on disk.
+    record_seq: u64,
+    durable_seq: u64,
+    js: Option<Arc<JsTier>>,
+    sockets: Sockets,
+    /// What each host's robots.txt says about AI, if anything.
+    ai: HashMap<String, Vec<String>>,
+    started: Instant,
+    draining: bool,
     jobs: JoinSet<Outcome>,
     running: HashMap<tokio::task::Id, Running>,
     seed_domains: HashSet<String>,
@@ -476,7 +635,6 @@ struct Crawler {
 pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Result<DeepStats> {
     std::fs::create_dir_all(&cfg.state_dir)?;
     let mut frontier = Frontier::open(&cfg.state_dir.join("frontier"), cfg.frontier.clone())?;
-    let out = Output::open(&cfg, &frontier)?;
     if cfg.recrawl {
         let n = frontier.begin_recrawl()?;
         if cfg.progress {
@@ -486,15 +644,14 @@ pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Resul
 
     let (dns, _) = open_dns(cfg.dns_mode, 50_000, Duration::from_secs(5)).await?;
     let dns = Arc::new(dns.allow_private(cfg.allow_private_addresses));
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(cfg.request_timeout)
-        .redirect(Policy::none())
-        .dns_resolver(Arc::new(CachedResolver(Arc::clone(&dns))))
-        .pool_max_idle_per_host(1)
-        .pool_idle_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(io::Error::other)?;
+    let sockets = Sockets::default();
+    let js = if cfg.js_fallback {
+        start_js(&cfg, &dns, &sockets).await
+    } else {
+        None
+    };
+    let sink = Sink::start(&cfg.state_dir, cfg.out_format, position(&frontier)?)?;
+    let durable_seq = frontier.counter("outbox_through")?;
     let mut c = Crawler {
         token: cfg
             .user_agent
@@ -503,17 +660,27 @@ pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Resul
             .unwrap_or("")
             .to_ascii_lowercase(),
         net: Arc::new(Net {
-            client,
+            http: HttpClient::new(Arc::clone(&dns), sockets.clone(), cfg.request_timeout)?,
             dns,
             ips: IpLimiter::new(cfg.ip),
             user_agent: cfg.user_agent.clone(),
             signer: cfg.signer.clone(),
             max_body_bytes: cfg.max_body_bytes,
+            warc: cfg.out_format.warc(),
+            latencies: Arc::default(),
             answered: Mutex::new((None, VecDeque::new())),
             checked: tokio::sync::Mutex::new(None),
         }),
         frontier,
-        out,
+        sink: Some(sink),
+        backlog: VecDeque::new(),
+        record_seq: durable_seq,
+        durable_seq,
+        js,
+        sockets,
+        ai: HashMap::new(),
+        started: Instant::now(),
+        draining: false,
         jobs: JoinSet::new(),
         running: HashMap::new(),
         seed_domains: HashSet::new(),
@@ -533,23 +700,59 @@ pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Resul
             Err(e) => eprintln!("warning: skipping seed {seed}: {e}"),
         }
     }
-    c.run(stop).await?;
+    let result = c.run(stop).await;
+    if let Some(sink) = c.sink.take() {
+        // The writer's own error says more than "the channel closed".
+        sink.finish().await?;
+    }
+    result?;
+    c.stats.last = c.snapshot();
     c.stats.generation = c.frontier.generation();
     c.stats.frontier = c.frontier.stats;
     Ok(c.stats)
+}
+
+/// Rendering is a bonus: without a browser the crawl goes on.
+async fn start_js(cfg: &DeepConfig, dns: &Arc<DnsCache>, sockets: &Sockets) -> Option<Arc<JsTier>> {
+    let js = JsConfig {
+        workers: cfg.js_workers,
+        chrome: cfg.chrome.clone(),
+        profiles: cfg.state_dir.join("chrome-profiles"),
+        page_deadline: PAGE_DEADLINE,
+        max_html_bytes: cfg.max_body_bytes,
+        user_agent: cfg.user_agent.clone(),
+        signer: cfg.signer.clone(),
+    };
+    match JsTier::start(js, Arc::clone(dns), sockets.clone()).await {
+        Ok(js) => {
+            if cfg.progress {
+                eprintln!("JavaScript rendering with {}", js.chrome().display());
+            }
+            Some(Arc::new(js))
+        }
+        Err(e) => {
+            eprintln!("warning: --enable-js-fallback: {e}; crawling over plain HTTP only");
+            None
+        }
+    }
+}
+
+fn writer_gone() -> io::Error {
+    io::Error::other("the output writer stopped")
 }
 
 impl Crawler {
     async fn run(&mut self, stop: impl Future<Output = ()>) -> io::Result<()> {
         const HOUSEKEEPING: Duration = Duration::from_secs(5);
         tokio::pin!(stop);
-        let started = Instant::now();
         let mut drain_until: Option<Instant> = None;
-        let mut next_sync = started + HOUSEKEEPING;
+        let mut next_sync = self.started + HOUSEKEEPING;
+        self.replay().await?;
         loop {
             let mut wake = next_sync;
             let mut idle = drain_until.is_some();
-            while !idle && self.jobs.len() < self.cfg.concurrency.max(1) {
+            while !idle && self.backlog.is_empty() && self.jobs.len() < self.cfg.concurrency.max(1)
+            {
                 if self
                     .cfg
                     .max_pages
@@ -587,55 +790,133 @@ impl Crawler {
                 }
                 wake = wake.min(until);
             }
+            let sink = self.sink.as_mut().ok_or_else(writer_gone)?;
+            let records = sink.records.clone();
             tokio::select! {
                 biased;
                 () = &mut stop, if drain_until.is_none() => {
                     if self.cfg.progress {
-                        eprintln!("\nstopping: waiting for {} running requests", self.jobs.len());
+                        eprintln!("stopping: waiting for {} running requests", self.jobs.len());
                     }
+                    self.draining = true;
                     drain_until = Some(Instant::now() + self.cfg.drain);
                 }
                 Some(done) = self.jobs.join_next_with_id(), if !self.jobs.is_empty() => self.finished(done)?,
+                permit = records.reserve(), if !self.backlog.is_empty() => {
+                    let permit = permit.map_err(|_| writer_gone())?;
+                    if let Some(record) = self.backlog.pop_front() {
+                        permit.send(record);
+                    }
+                }
+                ack = sink.acks.recv() => {
+                    self.written(ack.ok_or_else(writer_gone)?)?;
+                }
                 () = tokio::time::sleep_until(wake.into()) => {}
             }
             let now = Instant::now();
             if now >= next_sync {
                 next_sync = now + HOUSEKEEPING;
                 self.expire()?;
-                self.out.file.sync_data()?;
                 self.frontier.sync()?;
                 self.net.ips.prune_idle();
                 if self.cfg.progress {
-                    self.progress(started);
+                    eprintln!("{}", self.snapshot());
                 }
             }
         }
         // Whatever is still running did not happen: its leases go back.
         self.stats.interrupted = self.jobs.len() as u64;
         self.jobs.shutdown().await;
+        if let Some(js) = &self.js {
+            js.close().await;
+        }
         self.frontier.recover_leases()?;
-        self.out.file.sync_all()?;
         self.frontier.sync()?;
-        if self.cfg.progress {
-            self.progress(started);
-            eprintln!();
+        if let Some(sink) = self.sink.take() {
+            for record in self.backlog.drain(..) {
+                if sink.records.send(record).await.is_err() {
+                    break; // `finish` says why
+                }
+            }
+            if let Some(ack) = sink.finish().await? {
+                self.written(ack)?;
+            }
+        }
+        self.frontier.sync()
+    }
+
+    /// Send the writer what an earlier run committed but did not see
+    /// written.
+    async fn replay(&mut self) -> io::Result<()> {
+        let sink = self.sink.as_ref().ok_or_else(writer_gone)?;
+        while let Some((seq, bytes)) = self.frontier.next_outbox(self.record_seq)? {
+            let record = Record::decode(&bytes)?;
+            sink.records
+                .send((seq, record))
+                .await
+                .map_err(|_| writer_gone())?;
+            self.record_seq = seq;
         }
         Ok(())
     }
 
-    fn progress(&self, started: Instant) {
+    /// Records are safely in files: forget them, and remember where the
+    /// files end.
+    fn written(&mut self, ack: Ack) -> io::Result<()> {
+        self.durable_seq = ack.through;
+        self.frontier.clear_outbox(ack.through)?;
+        let at = ack.at;
+        let ends = [
+            at.jsonl_bytes,
+            at.parquet_files,
+            at.warc_file,
+            at.warc_bytes,
+        ];
+        for (name, n) in POSITION.into_iter().zip(ends) {
+            self.frontier.set_counter(name, n);
+        }
+        self.frontier.commit()
+    }
+
+    /// Add a record to the current step, and have it written after that.
+    fn write(&mut self, line: Map<String, Value>, warc: Vec<u8>) {
+        let record = Record { line, warc };
+        self.record_seq = self.frontier.put_outbox(record.encode());
+        self.backlog.push_back((self.record_seq, record));
+    }
+
+    fn snapshot(&self) -> Snapshot {
         let s = &self.stats;
-        eprint!(
-            "\r{} requests | {:.1}/s | ok {} | 304 {} | errors {} | queued {} | over budget {} | running {}   ",
-            s.page_requests,
-            s.page_requests as f64 / started.elapsed().as_secs_f64().max(0.001),
-            s.ok_html,
-            s.unchanged_304,
-            s.http_errors + s.fetch_errors,
-            self.frontier.stats.queued,
-            self.frontier.stats.over_budget,
-            self.jobs.len(),
-        );
+        let f = &self.frontier.stats;
+        let (front_queue, back_queue, active_hosts) = self.frontier.depths();
+        let l = self.net.latencies.lock().unwrap();
+        Snapshot {
+            elapsed: self.started.elapsed(),
+            page_requests: s.page_requests,
+            ok_html: s.ok_html,
+            errors: s.http_errors + s.fetch_errors,
+            tier1_pages: (s.ok_html + s.needs_js + s.soft_blocked).saturating_sub(s.js_rendered),
+            tier2_pages: s.js_rendered,
+            js_rescued: s.js_rescued,
+            js_failed: s.js_failed,
+            js_over_budget: s.js_over_budget,
+            conditional_requests: s.conditional_requests,
+            unchanged_304: s.unchanged_304,
+            front_queue,
+            back_queue,
+            active_hosts,
+            budget_rejected: f.over_budget,
+            trap_rejected: f.rejected,
+            running: self.jobs.len() as u64,
+            unwritten: self.record_seq - self.durable_seq,
+            sockets: self.sockets.open() as u64,
+            rss_bytes: (self.cfg.rss_now)(),
+            dns: l.dns.percentiles(),
+            tls: l.tls.percentiles(),
+            ttfb: l.ttfb.percentiles(),
+            total: l.total.percentiles(),
+            render: l.render.percentiles(),
+        }
     }
 
     // ---- Starting requests -----------------------------------------------------------
@@ -665,6 +946,8 @@ impl Crawler {
             } else {
                 None
             };
+            let conditional = |m: &Meta| m.etag.is_some() || m.last_modified.is_some();
+            self.stats.conditional_requests += u64::from(known.as_ref().is_some_and(conditional));
             self.jobs.spawn(async move {
                 let since = Instant::now();
                 let r = tokio::time::timeout(limit, net.page(&url, known)).await;
@@ -707,6 +990,62 @@ impl Crawler {
         self.running.insert(abort.id(), running);
     }
 
+    /// Should this page be rendered? If so, it is charged to its domain.
+    fn escalate(&mut self, entry: &Entry, got: &Got) -> io::Result<bool> {
+        let on = !self.draining && self.js.as_ref().is_some_and(|js| js.is_on());
+        let Some(page) = got.page.as_ref().filter(|_| on && got.rendered.is_none()) else {
+            return Ok(false);
+        };
+        let verdict = classify_page(got.status, &got.headers, page, &self.token);
+        if verdict.class != PageClass::NeedsJs
+            || verdict.directives.noindex
+            || self.pause(entry.slot) > MAX_RENDER_WAIT
+        {
+            return Ok(false);
+        }
+        let max = self.cfg.max_js_per_domain;
+        let paid = self.frontier.take_js_budget(&entry.domain, max)?;
+        self.stats.js_over_budget += u64::from(!paid);
+        Ok(paid)
+    }
+
+    /// Render a page we have as a shell. Its host stays busy meanwhile, and
+    /// gets its usual pause first: this is another visit.
+    fn start_render(&mut self, entry: Box<Entry>, mut got: Got) -> io::Result<()> {
+        let Some(js) = self.js.clone() else {
+            return Err(io::Error::other("rendering is off"));
+        };
+        self.frontier.renew(&entry);
+        let (pause, limit) = (self.pause(entry.slot), self.task_limit());
+        let rules = self.frontier.rules(entry.slot);
+        let (net, url) = (Arc::clone(&self.net), entry.url.clone());
+        let abort = self.jobs.spawn(async move {
+            let work = async {
+                tokio::time::sleep(pause).await;
+                let url = Url::parse(&url).map_err(|_| "error")?;
+                js.render(&url, rules).await
+            };
+            let r = tokio::time::timeout(limit, work).await;
+            got.rendered = Some(match r.unwrap_or(Err("js_busy")) {
+                Ok(r) => {
+                    net.latencies.lock().unwrap().render.record(r.took);
+                    got.page = Some(Box::new(Page::parse(&r.html)));
+                    Ok(())
+                }
+                Err(kind) => Err(kind),
+            });
+            Outcome::Page(Ok(got))
+        });
+        let running = Running {
+            slot: entry.slot,
+            origin: String::new(),
+            entry: Some(entry),
+            abort: abort.clone(),
+        };
+        self.running.insert(abort.id(), running);
+        self.frontier.commit()
+    }
+
     /// Abort fetches whose lease ran out; the URLs are queued again.
     fn expire(&mut self) -> io::Result<()> {
         for id in self.frontier.expire_leases(Instant::now())? {
@@ -739,7 +1078,15 @@ impl Crawler {
             return self.offline(run);
         }
         if self.offline.take().is_some() && self.cfg.progress {
-            eprintln!("\nnetwork is back");
+            eprintln!("network is back");
+        }
+        if let (Some(Outcome::Page(Ok(got))), Some(e)) = (&outcome, &run.entry) {
+            if self.escalate(e, got)? {
+                let (Some(Outcome::Page(Ok(got))), Some(e)) = (outcome, run.entry) else {
+                    unreachable!("matched above");
+                };
+                return self.start_render(e, got);
+            }
         }
         let delay = match (outcome, &run.entry) {
             (Some(Outcome::Offline), _) => unreachable!("handled above"),
@@ -754,7 +1101,7 @@ impl Crawler {
             (_, None) => self.cfg.host_delay,
         };
         self.frontier.release(run.slot, Instant::now(), delay)?;
-        self.frontier.commit_counter(PAGES_LEN, self.out.len)
+        self.frontier.commit()
     }
 
     /// Nothing was asked of the server: put the URL back as it was, and
@@ -781,13 +1128,13 @@ impl Crawler {
             self.offline = Some((now + pause, pause));
             if self.cfg.progress {
                 eprintln!(
-                    "\nno server reachable: is the network down? Pausing {} s",
+                    "no server reachable: is the network down? Pausing {} s",
                     pause.as_secs()
                 );
             }
         }
         self.frontier.release(run.slot, now, Duration::ZERO)?;
-        self.frontier.commit_counter(PAGES_LEN, self.out.len)
+        self.frontier.commit()
     }
 
     /// The pause a host gets after an ordinary response.
@@ -815,7 +1162,15 @@ impl Crawler {
                 return Ok(self.cfg.host_delay * 10 * *n);
             }
             RobotsAnswer::Missing => String::new(),
-            RobotsAnswer::Body(b) => b,
+            RobotsAnswer::Body(body, signals) => {
+                let host = origin.split_once("://").map_or(origin, |(_, h)| h);
+                if signals.is_empty() {
+                    self.ai.remove(host);
+                } else {
+                    self.ai.insert(host.to_owned(), signals);
+                }
+                body
+            }
         };
         self.robots_failures.remove(origin);
         let rules = RobotsRules::parse(&body, &self.token);
@@ -874,19 +1229,46 @@ impl Crawler {
         Ok(self.pause(entry.slot))
     }
 
-    fn line(&self, entry: &Entry) -> Map<String, Value> {
+    fn line(&self, entry: &Entry, got: Option<&Got>) -> Map<String, Value> {
+        let mut signals = self.ai.get(&entry.host).cloned().unwrap_or_default();
         let mut m = Map::new();
-        m.insert("url".into(), json!(entry.url));
-        m.insert("fetched_at".into(), json!(unix_ms() / 1000));
-        m.insert("crawl".into(), json!(self.frontier.generation()));
-        m.insert("depth".into(), json!(entry.depth));
-        m.insert("tier".into(), json!(entry.tier));
+        let mut put = |k: &str, v: Value| m.insert(k.to_owned(), v);
+        put("url", json!(entry.url));
+        put("host", json!(entry.host));
+        put("fetched_at", json!(unix_ms() / 1000));
+        put("crawl", json!(self.frontier.generation()));
+        put("depth", json!(entry.depth));
+        put("tier", json!(entry.tier));
+        put("render_tier", json!(got.map_or("http", Got::tier)));
+        put("js_rescued", json!(false));
+        if let Some(g) = got {
+            put("status", json!(g.status));
+            if let Some(t) = header(&g.headers, "content-type") {
+                put("content_type", json!(t));
+            }
+            put("dns_ms", json!(ms(g.timing.dns)));
+            if let Some(tls) = g.timing.tls {
+                put("tls_ms", json!(ms(tls)));
+            }
+            put("ttfb_ms", json!(ms(g.timing.ttfb)));
+            put("total_ms", json!(ms(g.timing.total)));
+            if let Some(Err(why)) = g.rendered {
+                put("js_error", json!(why));
+            }
+            signals.extend(ai::in_page(&g.headers, g.page.as_deref()));
+        }
+        put("ai_signals", json!(signals));
         m
     }
 
     /// A failure that may pass: try again later, or record it and, if the
     /// host keeps failing, give the host up.
-    fn failed(&mut self, entry: &Entry, what: Value, wait: Duration) -> io::Result<Duration> {
+    fn failed(
+        &mut self,
+        entry: &Entry,
+        got: Result<Got, &'static str>,
+        wait: Duration,
+    ) -> io::Result<Duration> {
         let n = self.failures.entry(entry.host.clone()).or_default();
         *n += 1;
         let give_up = *n >= MAX_HOST_FAILURES;
@@ -899,33 +1281,37 @@ impl Crawler {
             self.drop_host(entry.slot)?;
             self.frontier.finish(entry)?;
         }
-        let mut line = self.line(entry);
-        match &what {
-            Value::String(_) => self.stats.fetch_errors += 1,
-            _ => self.stats.http_errors += 1,
+        let mut line = self.line(entry, got.as_ref().ok());
+        match got {
+            Ok(got) => {
+                self.stats.http_errors += 1;
+                self.write(line, got.warc);
+            }
+            Err(kind) => {
+                self.stats.fetch_errors += 1;
+                line.insert("error".into(), json!(kind));
+                self.write(line, Vec::new());
+            }
         }
-        let key = if what.is_string() { "error" } else { "status" };
-        line.insert(key.into(), what);
-        self.out.write(line)?;
         Ok(wait)
     }
 
     fn page(&mut self, entry: &Entry, result: Result<Got, &'static str>) -> io::Result<Duration> {
         let pause = self.pause(entry.slot);
         let backoff = pause * 5 * 2u32.pow(entry.attempts.into());
-        let got = match result {
+        let mut got = match result {
             Ok(g) => g,
             Err(kind @ ("blocked_ip" | "dns_nxdomain")) => {
                 // There is no such server for us, now or in a minute.
                 self.drop_host(entry.slot)?;
                 self.frontier.finish(entry)?;
                 self.stats.fetch_errors += 1;
-                let mut line = self.line(entry);
+                let mut line = self.line(entry, None);
                 line.insert("error".into(), json!(kind));
-                self.out.write(line)?;
+                self.write(line, Vec::new());
                 return Ok(pause);
             }
-            Err(kind) => return self.failed(entry, json!(kind), backoff),
+            Err(kind) => return self.failed(entry, Err(kind), backoff),
         };
         match got.status {
             429 | 503 => {
@@ -933,15 +1319,14 @@ impl Crawler {
                     header(&got.headers, "retry-after").and_then(|v| v.trim().parse::<u64>().ok());
                 let wait =
                     asked.map_or(backoff * 2, |s| Duration::from_secs(s.min(MAX_RETRY_AFTER)));
-                return self.failed(entry, json!(got.status), wait.max(pause));
+                return self.failed(entry, Ok(got), wait.max(pause));
             }
-            500..=599 => return self.failed(entry, json!(got.status), backoff),
+            500..=599 => return self.failed(entry, Ok(got), backoff),
             _ => {}
         }
         self.failures.remove(&entry.host);
 
-        let mut line = self.line(entry);
-        line.insert("status".into(), json!(got.status));
+        let mut line = self.line(entry, Some(&got));
         match got.status {
             304 => {
                 self.stats.unchanged_304 += 1;
@@ -970,8 +1355,8 @@ impl Crawler {
                     }
                 }
             }
-            200..=299 => match got.page {
-                Some(page) => return self.html(entry, got.status, &got.headers, *page, line),
+            200..=299 => match got.page.take() {
+                Some(page) => return self.html(entry, got, *page, line),
                 None => {
                     line.insert("class".into(), json!("NOT_HTML"));
                 }
@@ -979,7 +1364,7 @@ impl Crawler {
             _ => self.stats.http_errors += 1,
         }
         self.frontier.finish(entry)?;
-        self.out.write(line)?;
+        self.write(line, got.warc);
         Ok(pause)
     }
 
@@ -990,13 +1375,28 @@ impl Crawler {
     fn html(
         &mut self,
         entry: &Entry,
-        status: u16,
-        headers: &[(String, String)],
+        got: Got,
         page: Page,
         mut line: Map<String, Value>,
     ) -> io::Result<Duration> {
         let pause = self.pause(entry.slot);
-        let verdict = classify_page(status, headers, &page, &self.token);
+        let headers = &got.headers;
+        let verdict = classify_page(got.status, headers, &page, &self.token);
+        match got.rendered {
+            None => {}
+            Some(Err(_)) => self.stats.js_failed += 1,
+            Some(Ok(())) => {
+                // By the measure that made it a shell in the first place.
+                let rescued =
+                    verdict.class == PageClass::OkHtml && verdict.text_chars >= TINY_TEXT_CHARS;
+                self.stats.js_rendered += 1;
+                self.stats.js_rescued += u64::from(rescued);
+                line.insert("js_rescued".into(), json!(rescued));
+            }
+        }
+        line.insert("text_len".into(), json!(verdict.text_chars));
+        let out_links = page.content.resolved_links(&entry.url).len();
+        line.insert("out_links".into(), json!(out_links));
         line.insert("class".into(), json!(verdict.class.as_str()));
         if !verdict.reasons.is_empty() {
             line.insert("reasons".into(), json!(verdict.reasons));
@@ -1010,7 +1410,7 @@ impl Crawler {
                 self.drop_host(entry.slot)?;
             }
             self.frontier.finish(entry)?;
-            self.out.write(line)?;
+            self.write(line, got.warc);
             return Ok(pause);
         }
 
@@ -1034,10 +1434,13 @@ impl Crawler {
 
         let print = fingerprint_stripped(&page.content.text, &page.stripped);
         let ok = verdict.class == PageClass::OkHtml;
-        let near = self.frontier.record_page(
+        let (cluster, near) = self.frontier.cluster_page(
             &entry.domain,
             print.as_ref().filter(|_| ok).map(|p| &p.sketch),
         )?;
+        if let Some(id) = cluster {
+            line.insert("simhash_cluster".into(), json!(format!("{id:016x}")));
+        }
         self.stats.near_duplicates += u64::from(near);
         match verdict.class {
             PageClass::NeedsJs => self.stats.needs_js += 1,
@@ -1083,24 +1486,30 @@ impl Crawler {
                 line.insert("text".into(), json!(page.content.text));
             }
         }
-        self.out.write(line)?;
+        self.write(line, got.warc);
         Ok(pause)
     }
 
     /// Offer a page's links, splitting its cash among them: a share each,
     /// two for links to another domain. Returns how many were queued.
     fn links(&mut self, entry: &Entry, page: &Page) -> io::Result<u64> {
-        let mut seen = HashSet::from([entry.id]);
+        let (mut seen, mut traps) = (HashSet::from([entry.id]), 0);
         let links: Vec<NormalizedUrl> = page
             .content
             .resolved_links(&entry.url)
             .iter()
             .filter_map(|l| rules::canonical(normalize(l).ok()?).ok())
             .filter(|u| {
-                rules::reject(u.as_str()).is_none() && self.in_scope(u) && seen.insert(u.key())
+                if !self.in_scope(u) || !seen.insert(u.key()) {
+                    return false;
+                }
+                let trap = rules::reject(u.as_str()).is_some();
+                traps += u64::from(trap);
+                !trap
             })
             .take(MAX_LINKS)
             .collect();
+        self.frontier.stats.rejected += traps;
         let weight = |u: &NormalizedUrl| {
             if u.budget_key() == entry.domain {
                 1.0

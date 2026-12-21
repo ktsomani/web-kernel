@@ -7,6 +7,9 @@ use tokio::net::TcpListener;
 
 use super::*;
 use crate::frontier::sitemap::tests::gzip;
+use crate::js_tier::tests::have_chrome;
+use crate::sink::tests::{field, parse_warc, read_parquet};
+use crate::sink::PAGES_FILE;
 
 // ---- Fixture server ----------------------------------------------------------------
 
@@ -27,11 +30,11 @@ struct Reply {
     wait: Duration,
 }
 
-fn html(body: impl Into<String>) -> Reply {
+fn html(body: impl Into<Vec<u8>>) -> Reply {
     Reply {
         status: 200,
         headers: vec![("content-type", "text/html".into())],
-        body: body.into().into_bytes(),
+        body: body.into(),
         ..Reply::default()
     }
 }
@@ -199,6 +202,7 @@ impl Dir {
         c.host_delay = Duration::from_millis(40);
         c.ip.delay = Duration::ZERO;
         c.progress = false;
+        c.out_format = OutFormat::Jsonl;
         c
     }
 
@@ -556,7 +560,10 @@ async fn an_interrupted_crawl_resumes_without_loss_or_repeats() {
 
     // A crash can also leave a line whose step was never committed.
     let file = dir.0.join(PAGES_FILE);
-    let mut f = OpenOptions::new().append(true).open(&file).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
     f.write_all(b"{\"url\":\"http://half.a.line").unwrap();
     drop(f);
 
@@ -584,6 +591,9 @@ async fn crawl_child() {
     let dir = std::mem::ManuallyDrop::new(Dir(dir.into())); // the parent's
     let mut cfg = dir.config(&[seed]);
     cfg.host_delay = Duration::from_millis(8);
+    if let Ok(f) = std::env::var("DEEP_CHILD_FORMAT") {
+        cfg.out_format = f.parse().unwrap();
+    }
     run(cfg).await;
 }
 
@@ -837,4 +847,293 @@ async fn unreachable_robots_means_no_pages() {
     let s = run(cfg).await;
     assert_eq!(site.paths(), ["/robots.txt"; 3]);
     assert_eq!((s.page_requests, s.hosts_dropped), (0, 1));
+}
+
+/// Everything written to Parquet: path by path, how often.
+fn table(dir: &Dir) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for e in std::fs::read_dir(&dir.0).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().is_some_and(|x| x == "parquet") {
+            for url in read_parquet(&path, "url") {
+                *out.entry(url).or_default() += 1;
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_processes_write_parquet_and_warc_once() {
+    const PAGES: usize = 90;
+    const KILLS: usize = 4;
+    let site = Server::start("127.0.0.1", |path, _| match path.strip_prefix("/p") {
+        Some(n) => {
+            let n: usize = n.parse().unwrap();
+            let links: Vec<String> = (2 * n + 1..2 * n + 3)
+                .filter(|i| *i < PAGES)
+                .map(|i| format!("/p{i}"))
+                .collect();
+            html(page(
+                path,
+                &links.iter().map(String::as_str).collect::<Vec<_>>(),
+            ))
+        }
+        None => plain(404, ""),
+    })
+    .await;
+    let dir = Dir::new();
+    let child = || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["deep::tests::crawl_child", "--exact", "--ignored"])
+            .env("DEEP_CHILD_DIR", &dir.0)
+            .env("DEEP_CHILD_SEED", format!("{}/p0", site.base))
+            .env("DEEP_CHILD_FORMAT", "both")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let pages = || site.paths().iter().filter(|p| p.starts_with("/p")).count();
+    for k in 1..=KILLS {
+        let mut c = child();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pages() < 16 * k {
+            assert!(
+                Instant::now() < deadline,
+                "no progress after kill {}",
+                k - 1
+            );
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        c.kill().unwrap();
+        c.wait().unwrap();
+        // An unfinished file is never under a name a reader would open.
+        table(&dir);
+    }
+    let mut last = child();
+    let status = tokio::task::spawn_blocking(move || last.wait());
+    assert!(status.await.unwrap().unwrap().success());
+
+    let rows = table(&dir);
+    assert_eq!(rows.len(), PAGES);
+    assert!(rows.values().all(|n| *n == 1), "{rows:?}");
+    let warc = parse_warc(&std::fs::read(dir.0.join("crawl-000001.warc.gz")).unwrap());
+    let mut responses: Vec<&str> = warc
+        .iter()
+        .filter(|(f, _)| field(f, "WARC-Type") == "response")
+        .map(|(f, _)| field(f, "WARC-Target-URI"))
+        .collect();
+    responses.sort_unstable();
+    assert_eq!(
+        responses,
+        rows.keys().collect::<Vec<_>>(),
+        "the same pages, once each"
+    );
+    assert_eq!(warc.len(), 1 + 2 * PAGES);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warc_keeps_bodies_as_sent() {
+    let long =
+        page("long", &[]).replace("</body>", &format!("<!--{}--></body>", "x".repeat(700_000)));
+    let site = Server::start("127.0.0.1", move |path, _| match path {
+        "/" => {
+            let mut r = html(gzip_text(&page("zipped", &["/long", "/pic", "/gone"])));
+            r.headers.push(("content-encoding", "gzip".into()));
+            r
+        }
+        "/long" => html(long.clone()),
+        "/pic" => plain(200, "not html"),
+        _ => plain(404, "no"),
+    })
+    .await;
+    let dir = Dir::new();
+    let mut cfg = dir.config(&[format!("{}/", site.base)]);
+    cfg.out_format = OutFormat::Warc;
+    let s = run(cfg).await;
+    assert_eq!(s.ok_html, 2, "gzip is decoded for the extractor");
+    let warc = parse_warc(&std::fs::read(dir.0.join("crawl-000001.warc.gz")).unwrap());
+    let get = |path: &str| {
+        let is =
+            |f| field(f, "WARC-Type") == "response" && field(f, "WARC-Target-URI").ends_with(path);
+        let (f, block) = warc.iter().find(|(f, _)| is(f)).unwrap();
+        let end = block.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        (f, &block[end..])
+    };
+    let truncated = |f: &Vec<(String, String)>| {
+        f.iter()
+            .find(|(k, _)| k == "WARC-Truncated")
+            .map(|(_, v)| v.clone())
+    };
+    let zipped = get(&format!("{}/", site.base));
+    assert_eq!(
+        zipped.1,
+        gzip_text(&page("zipped", &["/long", "/pic", "/gone"]))
+    );
+    assert_eq!(truncated(zipped.0), None);
+    let long = get("/long");
+    assert_eq!(
+        (long.1.len(), truncated(long.0).as_deref()),
+        (warc::MAX_BODY, Some("length"))
+    );
+    let pic = get("/pic");
+    assert_eq!(
+        (pic.1.len(), truncated(pic.0).as_deref()),
+        (0, Some("unspecified"))
+    );
+}
+
+fn gzip_text(s: &str) -> Vec<u8> {
+    gzip(s.as_bytes())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chromium_recovers_what_plain_http_cannot_see() {
+    if !have_chrome() {
+        return;
+    }
+    // Nothing but a script; its text and its link exist only after it ran.
+    fn shell(name: &str) -> Reply {
+        let text = page(name, &[])
+            .split("<p>")
+            .nth(1)
+            .unwrap()
+            .split("</p>")
+            .next()
+            .unwrap()
+            .to_owned();
+        html(format!(
+            "<!DOCTYPE html><html><head><title>{name}</title></head><body><div id=\"root\"></div>\
+             <script>const r = document.getElementById('root'); const p = document.createElement('p');\
+             p.textContent = atob('{}'); r.append(p);\
+             r.insertAdjacentHTML('beforeend', '<a href=\"/{name}/next\">next</a>');</script></body></html>",
+            base64_of(&text)
+        ))
+    }
+    let site = Server::start("127.0.0.1", |path, _| match path {
+        "/robots.txt" => plain(404, ""),
+        "/" => html(page("home", &["/a", "/b", "/c", "/wall"])),
+        "/a" | "/b" | "/c" => shell(&path[1..]),
+        "/wall" => html("<html><head><title>Just a moment...</title></head><body><div id=root></div></body></html>"),
+        _ => html(page(path, &[])),
+    })
+    .await;
+    let seeds = [format!("{}/", site.base)];
+
+    // Tier 1 alone: shells, no text, and their links are never found.
+    let dir = Dir::new();
+    let s = run(dir.config(&seeds)).await;
+    assert_eq!((s.needs_js, s.js_rendered, s.ok_html), (3, 0, 1));
+    for l in dir.lines().iter().filter(|l| l["class"] == "NEEDS_JS") {
+        assert_eq!(
+            (&l["render_tier"], &l["js_rescued"]),
+            (&json!("http"), &json!(false))
+        );
+        assert!(l["text_len"].as_u64().unwrap() < 50, "{l}");
+    }
+    let before = site.paths().len();
+
+    // With tier 2, two of the three fit the domain's budget.
+    let dir = Dir::new();
+    let mut cfg = dir.config(&seeds);
+    cfg.js_fallback = true;
+    cfg.max_js_per_domain = 2;
+    let s = run(cfg).await;
+    assert_eq!(
+        (s.js_rendered, s.js_rescued, s.js_failed, s.js_over_budget),
+        (2, 2, 0, 1)
+    );
+    assert_eq!((s.needs_js, s.soft_blocked), (1, 1));
+    assert!(!dir.0.join("chrome-profiles").exists());
+    assert_eq!(s.last.js_rescue_rate(), 100.0);
+    assert!(
+        s.last.render.count == 2 && s.last.ttfb.count > 5,
+        "{}",
+        s.last
+    );
+    let lines = dir.lines();
+    let rescued: Vec<&Value> = lines.iter().filter(|l| l["render_tier"] == "cdp").collect();
+    assert_eq!(rescued.len(), 2);
+    for l in rescued {
+        let name = l["title"].as_str().unwrap();
+        assert_eq!(
+            (&l["js_rescued"], &l["class"]),
+            (&json!(true), &json!("OK_HTML"))
+        );
+        assert!(l["text"].as_str().unwrap().contains(&word(name, 3)), "{l}");
+        assert_eq!(l["out_links"], 1);
+        assert_eq!(
+            site.count(&format!("/{name}/next")),
+            1,
+            "links made by scripts are followed"
+        );
+    }
+    let log = site.paths().split_off(before);
+    assert_eq!(
+        log.iter().filter(|p| *p == "/wall").count(),
+        1,
+        "a challenge is never rendered"
+    );
+    let visits = log
+        .iter()
+        .filter(|p| ["/a", "/b", "/c"].contains(&p.as_str()))
+        .count();
+    assert_eq!(visits, 5, "each once, and two more times in the browser");
+    assert_polite(&site, Duration::ZERO);
+}
+
+fn base64_of(s: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_browser_the_crawl_goes_on() {
+    let site = Server::start("127.0.0.1", |path, _| match path {
+        "/" => html(page("home", &["/app"])),
+        "/app" => html("<html><body><div id=\"root\"></div><script>1</script></body></html>"),
+        _ => plain(404, ""),
+    })
+    .await;
+    let dir = Dir::new();
+    let mut cfg = dir.config(&[format!("{}/", site.base)]);
+    cfg.js_fallback = true;
+    cfg.chrome = Some("no/such/browser".into());
+    let s = run(cfg).await;
+    assert_eq!(
+        (s.ok_html, s.needs_js, s.js_rendered + s.js_failed),
+        (1, 1, 0)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telemetry_adds_up() {
+    let site = Server::start("127.0.0.1", |path, _| match path {
+        "/" => html(page("home", &["/1", "/2", "/q/r/q/r/", "/x.zip"])),
+        _ => {
+            let mut r = html(page(path, &[]));
+            r.wait = Duration::from_millis(60);
+            r
+        }
+    })
+    .await;
+    let dir = Dir::new();
+    let mut cfg = dir.config(&[format!("{}/", site.base)]);
+    cfg.frontier.domain_budget = 2;
+    let s = run(cfg).await.last;
+    assert_eq!(
+        (s.page_requests, s.ok_html, s.tier1_pages, s.tier2_pages),
+        (2, 2, 2, 0)
+    );
+    assert_eq!((s.budget_rejected, s.trap_rejected), (1, 2));
+    assert_eq!(
+        (s.front_queue, s.back_queue, s.running, s.unwritten),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        (s.total.count, s.tls.count),
+        (3, 0),
+        "robots.txt and two pages, no TLS"
+    );
+    assert!(s.ttfb.p99 >= 59.0 && s.ttfb.p99 < 1_000.0, "{s}");
 }

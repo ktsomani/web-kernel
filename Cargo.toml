@@ -27,6 +27,14 @@ aho-corasick = "1.1"
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["tokio", "https-aws-lc-rs", "tls-aws-lc-rs", "rustls-platform-verifier"] }
 # Deep crawl only (feature `deep` of drum-frontier):
 fjall = "3.1.13"
+hdrhistogram = { version = "7.6", default-features = false }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = { version = "60.2", default-features = false }
+arrow-schema = { version = "60.2", default-features = false }
+# Raw Chrome DevTools Protocol (loopback only, so no TLS):
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+tower-service = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # Inspect API only (feature `serve` of drum-frontier):
 axum = "0.8"
 tokio-stream = "0.1"

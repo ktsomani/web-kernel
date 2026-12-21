@@ -19,6 +19,7 @@ results.jsonl and telemetry.jsonl to --out; re-running resumes.
 
 options:
   --input FILE             Tranco CSV (required)
+  --out-format jsonl       the only format of the census   (default jsonl)
   --limit N                only the first N domains
   --out DIR                output directory                 (default census-out)
   --concurrency N          domains in flight at once        (default 200)
@@ -99,6 +100,15 @@ fn run_census(args: &[String]) -> Result<(), String> {
             "--concurrency" => cfg.concurrency = num(val()?)?.clamp(1, 2_000) as usize,
             "--ip-max-inflight" => cfg.ip.max_inflight = num(val()?)?.clamp(1, 64) as usize,
             "--ip-delay-ms" => cfg.ip.delay = Duration::from_millis(num(val()?)?),
+            "--out-format" => match val()?.as_str() {
+                "jsonl" => {}
+                other => {
+                    return Err(format!(
+                        "--out-format {other}: the census writes jsonl only, which its resume and \
+                         census-report read; parquet and warc are for crawl --state-dir"
+                    ))
+                }
+            },
             "--dns-mode" => cfg.dns_mode = val()?.parse().map_err(|e| format!("{arg}: {e}"))?,
             "--probe-llms-txt" => cfg.probe_llms_txt = parse_bool(arg, &val()?)?,
             "--user-agent" => cfg.user_agent = val()?,

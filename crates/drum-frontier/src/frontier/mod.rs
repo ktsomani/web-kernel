@@ -221,6 +221,10 @@ pub struct Frontier {
     touched: HashSet<u64>,
     /// Running mean of the cash a link receives.
     mean_cash: f32,
+    /// URLs in `front`.
+    pending: u64,
+    /// The last sequence number used in the outbox.
+    outbox_seq: u64,
     /// When each lease of this process was taken.
     leased: HashMap<u64, Instant>,
     pub stats: FrontierStats,
@@ -288,7 +292,19 @@ impl Frontier {
             bloom.insert(Reader(&key).u64());
         }
         let n = cfg.active_hosts.max(1);
+        let pending = match store.counter("pending")? {
+            Some(n) => n,
+            // Written before this was counted.
+            None => store.front.iter().count() as u64,
+        };
+        let outbox_seq = match store.outbox.last_key_value() {
+            Some(kv) => Reader(&kv.key().map_err(io_err)?).u64(),
+            None => 0,
+        }
+        .max(store.counter("outbox_through")?.unwrap_or(0));
         let mut f = Frontier {
+            pending,
+            outbox_seq,
             generation: store.counter("generation")?.unwrap_or(1),
             seq: store.counter("seq")?.unwrap_or(0),
             slots: (0..n).map(|_| None).collect(),
@@ -326,10 +342,71 @@ impl Frontier {
         Ok(self.store.counter(name)?.unwrap_or(0))
     }
 
-    /// Commit the current step, and this counter in the same atomic write.
-    pub fn commit_counter(&mut self, name: &str, n: u64) -> io::Result<()> {
+    /// Save a counter as part of the current step.
+    pub fn set_counter(&mut self, name: &str, n: u64) {
         self.batch.insert(&self.store.state, name, counter_value(n));
-        self.commit()
+    }
+
+    // ---- Outbox ------------------------------------------------------------------
+
+    /// Keep an output record until [`clear_outbox`](Self::clear_outbox).
+    /// Part of the current step. Returns its sequence number.
+    pub fn put_outbox(&mut self, record: Vec<u8>) -> u64 {
+        self.outbox_seq += 1;
+        self.batch
+            .insert(&self.store.outbox, self.outbox_seq.to_be_bytes(), record);
+        self.outbox_seq
+    }
+
+    /// The first record after sequence number `after`.
+    pub fn next_outbox(&self, after: u64) -> io::Result<Option<(u64, Vec<u8>)>> {
+        let from = (after + 1).to_be_bytes();
+        let Some(kv) = self.store.outbox.range(from..).next() else {
+            return Ok(None);
+        };
+        let (k, v) = kv.into_inner().map_err(io_err)?;
+        Ok(Some((Reader(&k).u64(), v.to_vec())))
+    }
+
+    /// Records up to `through` are safely written: forget them. Part of the
+    /// current step.
+    pub fn clear_outbox(&mut self, through: u64) -> io::Result<()> {
+        let from = self.counter("outbox_through")? + 1;
+        for seq in from..=through {
+            self.batch.remove(&self.store.outbox, seq.to_be_bytes());
+        }
+        self.set_counter("outbox_through", through);
+        Ok(())
+    }
+
+    // ---- Gauges ------------------------------------------------------------------
+
+    /// URLs waiting on disk only, URLs in the per-host queues in memory,
+    /// and the hosts these belong to.
+    pub fn depths(&self) -> (u64, u64, u64) {
+        let slots = || self.slots.iter().flatten();
+        let back: usize = slots()
+            .map(|s| s.queue.len().saturating_sub(s.stale.len()))
+            .sum();
+        let back = back as u64;
+        (
+            self.pending.saturating_sub(back),
+            back,
+            slots().count() as u64,
+        )
+    }
+
+    // ---- JavaScript budget -------------------------------------------------------
+
+    /// Take one of a domain's `max` renderings per crawl. Part of the step.
+    pub fn take_js_budget(&mut self, domain: &str, max: u32) -> io::Result<bool> {
+        let name = format!("js/{}/{domain}", self.generation);
+        let used = self.counter(&name)?;
+        if used >= max.into() {
+            return Ok(false);
+        }
+        self.set_counter(&name, used + 1);
+        Ok(true)
     }
 
     /// Write the current step: everything since the last commit, atomically.
@@ -345,6 +422,8 @@ impl Frontier {
             .insert(&self.store.state, "seq", counter_value(self.seq));
         self.batch
             .insert(&self.store.state, "mean_cash", counter_value(mean));
+        self.batch
+            .insert(&self.store.state, "pending", counter_value(self.pending));
         std::mem::replace(&mut self.batch, self.store.batch())
             .commit()
             .map_err(io_err)
@@ -563,6 +642,7 @@ impl Frontier {
         };
         self.batch
             .insert(&self.store.front, key.to_bytes(), item.to_vec());
+        self.pending += 1;
         let cash = item.cash;
         self.set_seen(id, Seen::Pending { key, cash });
         if !self.by_host.contains_key(&host) {
@@ -591,6 +671,7 @@ impl Frontier {
             return Ok(None);
         };
         self.batch.remove(&self.store.front, key.to_bytes());
+        self.pending = self.pending.saturating_sub(1);
         if let Some(&i) = self.by_host.get(&key.host) {
             self.slot(i).stale.insert(key.seq);
         }
@@ -628,23 +709,39 @@ impl Frontier {
     /// Count a fetched page. Returns whether it is a near-duplicate of one
     /// of the domain's recent pages.
     pub fn record_page(&mut self, domain: &str, sketch: Option<&Sketch>) -> io::Result<bool> {
+        Ok(self.cluster_page(domain, sketch)?.1)
+    }
+
+    /// [`record_page`](Self::record_page), with the page's near-duplicate
+    /// cluster: an id made from the sketch of the cluster's first page.
+    pub fn cluster_page(
+        &mut self,
+        domain: &str,
+        sketch: Option<&Sketch>,
+    ) -> io::Result<(Option<u64>, bool)> {
         let d = self.domain(id_of(domain))?;
         d.pages += 1;
         let Some(sketch) = sketch else {
-            return Ok(false);
+            return Ok((None, false));
         };
-        if d.sketches
+        let cluster = |s: &Sketch| {
+            let bytes: Vec<u8> = s.iter().flat_map(|h| h.to_le_bytes()).collect();
+            Some(xxh3_64(&bytes))
+        };
+        let first = d
+            .sketches
             .iter()
-            .any(|s| jaccard(s, sketch) >= DUPLICATE_JACCARD)
-        {
+            .find(|s| jaccard(s, sketch) >= DUPLICATE_JACCARD);
+        if let Some(first) = first {
+            let id = cluster(first);
             d.duplicates += 1;
-            return Ok(true);
+            return Ok((id, true));
         }
         if d.sketches.len() == SKETCHES_PER_DOMAIN {
             d.sketches.remove(0);
         }
         d.sketches.push(*sketch);
-        Ok(false)
+        Ok((cluster(sketch), false))
     }
 
     /// `(budget, admitted)` of a domain.
@@ -730,6 +827,7 @@ impl Frontier {
                 seq: item.seq,
             };
             self.batch.remove(&self.store.front, key.to_bytes());
+            self.pending = self.pending.saturating_sub(1);
             let allowed = item.sitemap || Url::parse(&url).is_ok_and(|u| rules.allowed(&u));
             if !allowed {
                 self.set_done(id);
@@ -895,6 +993,11 @@ impl Frontier {
         Ok(())
     }
 
+    pub fn rules(&mut self, slot: SlotId) -> Option<Arc<RobotsRules>> {
+        let s = self.same_slot(slot)?;
+        Some(Arc::clone(&s.rules.as_ref()?.0))
+    }
+
     /// The host's robots.txt, good for `ttl`.
     pub fn set_rules(&mut self, slot: SlotId, rules: RobotsRules, now: Instant, ttl: Duration) {
         if let Some(s) = self.same_slot(slot) {
@@ -930,6 +1033,7 @@ impl Frontier {
                 let item = Item::decode(&mut Reader(&v));
                 let url = format!("{}://{name}{}", scheme(item.https), item.path);
                 self.batch.remove(&self.store.front, k);
+                self.pending = self.pending.saturating_sub(1);
                 self.set_done(url_id(&url, item.sitemap));
                 pages += u32::from(!item.sitemap);
                 dropped += 1;
@@ -977,6 +1081,13 @@ impl Frontier {
             self.requeue(entry.id, lease);
         }
         Ok(())
+    }
+
+    /// Start the lease time again: the URL is still being worked on.
+    pub fn renew(&mut self, entry: &Entry) {
+        if let Some(since) = self.leased.get_mut(&entry.id) {
+            *since = Instant::now();
+        }
     }
 
     fn retry_id(&mut self, id: u64) -> io::Result<bool> {

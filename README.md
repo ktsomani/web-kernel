@@ -161,7 +161,7 @@ How it is built (`src/frontier/`, `src/deep.rs`):
 
 - **Mercator two-level frontier.** Four priority tiers in an embedded [fjall](https://github.com/fjall-rs/fjall) LSM store (LZ4): seeds and sitemap URLs, high-OPIC and cross-domain links, shallow same-host links, deep links. In memory, at most 1,024 hosts are active, each with one FIFO of prefix-compressed `/path?query` bytes (the host is stored once), ordered by a min-heap on the time the host may next be asked. An empty host queue refills from its tiers by weight (8:4:2:1).
 - **Leases.** Popping a URL writes a lease in the same atomic batch. Leases left by a stopped or crashed process go back to the queue on start without costing the URL a try. A lease older than 120 s is taken back during a run.
-- **Exactly once.** The length of `pages.jsonl` is saved in the same atomic batch as the step that wrote its line, and on start the file is cut back to it. A test kills the crawl process 5 times; every page is written exactly once.
+- **Exactly once.** Each output record is saved in the same atomic batch as the step that made it, and kept until a file holding it is on disk (see Output below). Tests kill the crawl process 5 times with JSON lines and 4 times with Parquet and WARC; every page is written exactly once.
 - **Dedup and traps.** Canonical URLs (lowercase host, no fragment, no `utm_*`/`fbclid`/`gclid`/`ref`, sorted query) are checked against a Bloom filter (16 MiB for 10M URLs), then the seen-set on disk. `<link rel="canonical">` to an already-fetched page on the same domain stops link-following. Rejected before queueing: over 512 bytes, over 12 path segments, over 6 query parameters, binary extensions, repeating segments (`/a/b/a/b/`), calendar paths (`/cal/2026/01/02/`).
 - **BEAST budgets.** Each registrable domain may admit `--default-domain-budget` URLs (default 100), checked before queueing. Links from other domains raise it, by 25% of the default per distinct referring domain up to 10×, but only after 5 pages and while at most 20% of its pages are near-duplicates (MinHash, `shingle.rs`).
 - **OPIC.** Seeds start with 1.0 cash; a page splits its cash among its links, a cross-domain link getting a double share. Cash picks the tier, and a URL found again with more cash moves up.
@@ -186,9 +186,35 @@ How it is built (`src/frontier/`, `src/deep.rs`):
 
 The first live run, before the outage check existed, stalled after 40 s with every request waiting on DNS, and the connection itself was down. I cannot tell whether the crawl's own load caused the drop; the crawl now survives it either way, and a test takes its fixture server down for 8 s mid-crawl.
 
+### JavaScript rendering, output files, telemetry
+
+```sh
+cargo run --release -p drum-frontier --features deep -- crawl --state-dir crawl-state \
+  --seeds seeds.txt --enable-js-fallback --max-js-per-domain 10 --js-workers 2 --out-format both
+duckdb -c "select render_tier, count(*), sum(js_rescued::int) from 'crawl-state/pages-*.parquet' group by 1"
+```
+
+- **Two tiers (`js_tier.rs`).** Pages are read over plain HTTP. Only a page classified NEEDS_JS (almost no text, plus a script-shell marker) goes to headless Chromium, if its domain has budget left. The host gets its usual pause first, and the rendered HTML runs through the same extractor, classifier and near-duplicate check. `render_tier` is `http` or `cdp`; `js_rescued` means the render gave at least 250 characters of real text. **Bot challenges are never rendered**: using a browser to get past them would be evading a block.
+- **Bounded.** Raw CDP over one WebSocket per browser, `--js-workers` browsers started on first need, four tabs in all, a fresh browser context per page, a 15 s deadline. A dead browser is started again; after three failed starts, or with no browser installed, the crawl warns and goes on over HTTP. On Windows a job object ends the browsers even if the crawler is killed.
+- **Fenced.** Chromium's only network is a proxy inside the crawler, which resolves names through the same SSRF-checked DNS cache, so page scripts cannot reach loopback or private addresses. Images, fonts, styles, media and 26 tracker domains are refused before they are sent. The page may not navigate away, and requests to its own origin obey its robots.txt. Requests to other origins are not checked against theirs.
+- **Output (`sink.rs`).** One writer thread behind a 256-record channel; when it is full, no new fetch starts. `parquet` (default): Zstd level 3, row groups of 1,000, a new file every 10,000 rows or 5 minutes, under a `.tmp` name until complete. `warc`: WARC 1.1, one gzip member per record, bodies as sent up to 512 KiB, `revisit` records for `304`. `both`, or `jsonl` for the old `pages.jsonl`. Each record is stored in the frontier in the same atomic step as the crawl, and deleted once a complete file holds it. That is why killing the process never loses or repeats a row, even though a half-written Parquet file cannot be read.
+- **`simhash_cluster`** is the near-duplicate cluster within a domain. It comes from the crawler's MinHash sketches, not from SimHash.
+- **Telemetry (`telemetry.rs`).** Every 5 s and at the end: p50/p95/p99 from HDR histograms for DNS, TLS, time to first byte, total and rendering; HTTP and Chromium page counts, rescue rate, `304` hit rate, queue depths on disk and in memory, budget and trap rejections, open sockets, memory. A small `hyper` connector times TLS apart from TCP. Cached lookups and reused connections are left out of the DNS and TLS percentiles rather than counted as zero.
+
+**Live run.** 2026-12-21, the same 30 seeds, rendering on, `--out-format both`, 64 in flight. 45 s, then Ctrl+C: 829 page requests. DuckDB read 815 unique rows, and `warcio` verified the digest of every WARC record. Then I killed the crawler outright 28 s into a second run and resumed for 30 s: 1,095 unique URLs, the same set in both formats, and none of the 12 Chromium processes left behind.
+
+| First run | p50 | p95 | p99 |
+|---|---|---|---|
+| DNS (uncached) | 134 ms | 709 ms | 1,802 ms |
+| TLS handshake | 128 ms | 1,091 ms | 2,560 ms |
+| Time to first byte | 260 ms | 1,431 ms | 3,647 ms |
+| Whole request | 641 ms | 3,301 ms | 6,271 ms |
+
+Rendering was rare: 13 attempts among 582 HTML pages. 12 rendered, 6 of them with at least 250 characters of text that plain HTTP had not shown (Auth0 Marketplace, scoop.sh, a NASA image page), at a median of 7.4 s each. The telemetry also showed up to 692 open sockets for 64 running requests. Connections idled for 10 s while hosts mostly came back later than that, so the idle time is now 3 s.
+
 Tests (`deep/tests.rs`, `frontier/tests.rs`) run against local servers: multi-hop discovery and depth limit, strict per-host spacing, the budget cap on an endless site, trap rejection, gzip sitemap indexes with CDATA, `304` recrawl, Retry-After, canonical duplicates, bot walls, unreachable robots.txt, the network outage, Ctrl+C draining, `--max-pages` as a pause, lease recovery after a stop, and 25 simulated crashes plus 5 real process kills with nothing lost or repeated.
 
-Limits: robots.txt rules are cached in memory, so a resumed run fetches them again (fine under RFC 9309, but wasteful: in the 300-page resume it made 1,020 robots.txt requests). The deep crawler writes no `escalate.jsonl` yet, so its NEEDS_JS pages are not rendered by cdp-escalator. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
+Limits: robots.txt rules are cached in memory, so a resumed run fetches them again (fine under RFC 9309, but wasteful: in the 300-page resume it made 1,020 robots.txt requests). Memory was about 300 MB in the first run and about 490 MB in the resumed ones, not counting Chromium; I have not looked into the difference. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
 
 ## Live Inspector API
 
@@ -273,7 +299,7 @@ An end-to-end test runs the census against nine local fixture sites. It checks r
 ## Reproduce
 
 ```sh
-# Rust: 291 tests with all features; 82 in the default build
+# Rust: 312 tests with all features (4 need Chrome or Chromium and skip without it); 82 in the default build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
@@ -299,7 +325,8 @@ Needs Rust, Node ≥ 22, npm and `openssl` (for the throwaway signing key, creat
 ```
 crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, stream, classify), inspect (SSE API),
                         census/ (signals, report), frontier/ (Mercator tiers on fjall, leases, budgets, sitemaps),
-                        deep (resumable crawl), politeness, shingle, net_guard, CLI
+                        deep (resumable crawl), js_tier (CDP), sink/ (Parquet, WARC),
+                        telemetry, http, politeness, shingle, net_guard, CLI
 cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOCKED through
 scripts/                run_hybrid_bench.sh, fixture-server.mjs
 docs/census-100k.md     what the 100,000-domain census found

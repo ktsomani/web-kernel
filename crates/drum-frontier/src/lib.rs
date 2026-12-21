@@ -23,6 +23,16 @@ pub mod drum;
 pub mod deep;
 #[cfg(feature = "deep")]
 pub mod frontier;
+#[cfg(feature = "deep")]
+pub mod http;
+#[cfg(feature = "deep")]
+pub mod js_tier;
+#[cfg(feature = "deep")]
+pub mod sink;
+#[cfg(feature = "deep")]
+pub mod telemetry;
+#[cfg(any(feature = "serve", feature = "deep"))]
+mod tls;
 #[cfg(feature = "serve")]
 pub mod inspect;
 pub mod net_guard;

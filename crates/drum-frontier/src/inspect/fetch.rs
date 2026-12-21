@@ -5,7 +5,6 @@
 //! first byte, total.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Empty};
@@ -16,9 +15,11 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::{self, pki_types::ServerName, ClientConfig};
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 use url::{Host, Url};
+
+use crate::tls::tls_config;
 
 /// What to do when a body passes the cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,26 +102,6 @@ impl FetchError {
             }
         }
     }
-}
-
-fn tls_config() -> Result<Arc<ClientConfig>, String> {
-    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            // The same provider and verifier reqwest uses for the crawler.
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
-                .map_err(|e| e.to_string())?;
-            let mut cfg = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| e.to_string())?
-                .dangerous() // a custom verifier, not "no verification"
-                .with_custom_certificate_verifier(Arc::new(verifier))
-                .with_no_client_auth();
-            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-            Ok(Arc::new(cfg))
-        })
-        .clone()
 }
 
 /// GET `url` from exactly `ip`, sending `headers` (plus `Host`).

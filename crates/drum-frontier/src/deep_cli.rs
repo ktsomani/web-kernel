@@ -5,14 +5,14 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use drum_frontier::crawl::signing::HttpSigner;
-use drum_frontier::deep::{crawl, DeepConfig, PAGES_FILE};
+use drum_frontier::deep::{crawl, DeepConfig};
 
 const USAGE: &str = "\
 usage: drum-frontier crawl --state-dir DIR [--seeds FILE] [URL ...] [options]
 
 Follow links from the seeds over a frontier kept on disk. Ctrl+C stops
 cleanly; run the same command again to continue, also after a crash.
-Writes DIR/pages.jsonl.
+Writes Parquet, WARC or JSON lines to DIR.
 
 options:
   --state-dir DIR             frontier, crawl metadata and output (required)
@@ -25,11 +25,22 @@ options:
   --recrawl                   fetch known pages again, with If-None-Match
                               and If-Modified-Since
   --seed-domains-only         do not follow links to other domains
+  --out-format FORMAT         parquet | warc | both | jsonl  (default parquet)
+                              parquet: DIR/pages-*.parquet
+                              warc:    DIR/crawl-*.warc.gz, bodies to 512 KiB
+                              jsonl:   DIR/pages.jsonl
+  --enable-js-fallback        render pages that are empty without JavaScript
+                              in headless Chrome/Chromium, if there is one
+  --max-js-per-domain N       renderings per domain and crawl (default 10)
+  --js-workers N              browser processes, 1 to 4      (default 2);
+                              four tabs in all
+  --chrome PATH               browser to use (default: CHROME_PATH, then
+                              Playwright's Chromium, Chrome, Chromium, Edge)
   --dns-mode MODE             doh | dot | udp | system       (default doh)
   --user-agent UA             (default web-kernel/<version> (+repo URL))
   --sign-key FILE.pem         Ed25519 key: sign requests (RFC 9421)
   --signature-agent URL       Web Bot Auth key directory
-  --quiet                     no live progress line
+  --quiet                     no telemetry every five seconds
 
 Ctrl+C (or Ctrl+Break, or SIGTERM) waits up to 10 s for running requests,
 then saves everything. If the network goes down, the crawl pauses instead
@@ -100,6 +111,13 @@ fn parse(args: &[String]) -> Result<DeepConfig, String> {
             "--user-agent" => cfg.user_agent = val()?,
             "--sign-key" => sign_key = Some(PathBuf::from(val()?)),
             "--signature-agent" => agent = Some(val()?),
+            "--out-format" => {
+                cfg.out_format = val()?.parse().map_err(|e| format!("{arg}: {e}"))?;
+            }
+            "--enable-js-fallback" => cfg.js_fallback = true,
+            "--max-js-per-domain" => cfg.max_js_per_domain = num(val()?)?,
+            "--js-workers" => cfg.js_workers = num(val()?)?.clamp(1, 4) as usize,
+            "--chrome" => cfg.chrome = Some(PathBuf::from(val()?)),
             "--quiet" => cfg.progress = false,
             flag if flag.starts_with('-') => {
                 return Err(format!(
@@ -109,6 +127,7 @@ fn parse(args: &[String]) -> Result<DeepConfig, String> {
             url => cfg.seeds.extend(seed(url)),
         }
     }
+    cfg.rss_now = crate::sysmem::current_rss_bytes;
     cfg.state_dir = state_dir.ok_or("--state-dir is required")?;
     if let Some(path) = &sign_key {
         let pem = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -132,7 +151,13 @@ fn parse(args: &[String]) -> Result<DeepConfig, String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let cfg = parse(args)?;
-    let out = cfg.state_dir.join(PAGES_FILE);
+    let files = match cfg.out_format.as_str() {
+        "jsonl" => "pages.jsonl",
+        "parquet" => "pages-*.parquet",
+        "warc" => "crawl-*.warc.gz",
+        _ => "pages-*.parquet, crawl-*.warc.gz",
+    };
+    let out = format!("{} ({files})", cfg.state_dir.display());
     eprintln!(
         "crawl: {} seed(s) -> {} | {} in flight, {} pages per domain | dns {} | UA {:?}{}",
         cfg.seeds.len(),
@@ -192,7 +217,18 @@ fn run(args: &[String]) -> Result<(), String> {
             s.network_pauses
         );
     }
-    println!("  output             {}", out.display());
+    if s.js_rendered + s.js_failed + s.js_over_budget > 0 {
+        println!(
+            "  JavaScript         {} rendered, {} gave text ({:.0}%), {} failed, {} over budget",
+            s.js_rendered,
+            s.js_rescued,
+            s.last.js_rescue_rate(),
+            s.js_failed,
+            s.js_over_budget
+        );
+    }
+    println!("  output             {out}");
+    println!("{}", s.last);
     Ok(())
 }
 
@@ -229,6 +265,7 @@ async fn stop_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drum_frontier::sink::OutFormat;
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
@@ -247,6 +284,14 @@ mod tests {
             (Some(5_000), 3, 16)
         );
         assert_eq!((c.frontier.domain_budget, c.recrawl), (7, true));
+        assert_eq!((c.out_format, c.js_fallback), (OutFormat::Parquet, false));
+        let c = parse(&args(
+            "--state-dir d a.test --out-format both --enable-js-fallback --max-js-per-domain 3 --js-workers 9",
+        ))
+        .unwrap();
+        assert_eq!((c.out_format, c.js_fallback), (OutFormat::Both, true));
+        assert_eq!((c.max_js_per_domain, c.js_workers), (3, 4));
+        assert!(parse(&args("--state-dir d a.test --out-format csv")).is_err());
         for bad in [
             "a.test",
             "--state-dir",
