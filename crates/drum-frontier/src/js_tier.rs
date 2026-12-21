@@ -901,7 +901,8 @@ impl PageRun<'_> {
         let Ok(url) = Url::parse(url) else {
             return false;
         };
-        if is_tracker(&url) {
+        // Full Chrome asks for the icon by itself; the headless shell does not.
+        if is_tracker(&url) || url.path() == "/favicon.ico" {
             return false;
         }
         let own = url.origin() == self.url.origin();
