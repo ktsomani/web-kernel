@@ -147,6 +147,49 @@ What each run spent its page slots on, from `pages.jsonl`:
 - archive.org rendered 822 KB and yielded 0 characters: its content lives in shadow DOM, which `innerText` does not enter. Extraction now walks open shadow roots and slots when the normal pass finds little text: archive.org now gives 164 characters, still under the 250-character threshold.
 - Many STILL_EMPTY pages are genuinely sparse first screens: Google's homepage, a Kahoot PIN prompt, SSO logins, logged-out app shells. Two pages went from RENDERED to STILL_EMPTY between the two renders (auth0 marketplace, naver). The fixes only add text, so that change came from the live sites.
 
+## Deep crawl: resumable, multi-hop
+
+`drum-frontier crawl --state-dir DIR` (feature `deep`) follows links for as long as you let it, and picks up where it stopped after Ctrl+C, a crash or `kill -9`. Without `--state-dir`, `crawl` is still the single-run crawler above, with the same flags and files.
+
+```sh
+cargo run --release -p drum-frontier --features deep -- crawl \
+  --state-dir crawl-state --seeds seeds.txt --max-depth 5 --default-domain-budget 100
+# Run the same command again to continue; add --recrawl to revisit with conditional GETs.
+```
+
+How it is built (`src/frontier/`, `src/deep.rs`):
+
+- **Mercator two-level frontier.** Four priority tiers in an embedded [fjall](https://github.com/fjall-rs/fjall) LSM store (LZ4): seeds and sitemap URLs, high-OPIC and cross-domain links, shallow same-host links, deep links. In memory, at most 1,024 hosts are active, each with one FIFO of prefix-compressed `/path?query` bytes (the host is stored once), ordered by a min-heap on the time the host may next be asked. An empty host queue refills from its tiers by weight (8:4:2:1).
+- **Leases.** Popping a URL writes a lease in the same atomic batch. Leases left by a stopped or crashed process go back to the queue on start without costing the URL a try. A lease older than 120 s is taken back during a run.
+- **Exactly once.** The length of `pages.jsonl` is saved in the same atomic batch as the step that wrote its line, and on start the file is cut back to it. A test kills the crawl process 5 times; every page is written exactly once.
+- **Dedup and traps.** Canonical URLs (lowercase host, no fragment, no `utm_*`/`fbclid`/`gclid`/`ref`, sorted query) are checked against a Bloom filter (16 MiB for 10M URLs), then the seen-set on disk. `<link rel="canonical">` to an already-fetched page on the same domain stops link-following. Rejected before queueing: over 512 bytes, over 12 path segments, over 6 query parameters, binary extensions, repeating segments (`/a/b/a/b/`), calendar paths (`/cal/2026/01/02/`).
+- **BEAST budgets.** Each registrable domain may admit `--default-domain-budget` URLs (default 100), checked before queueing. Links from other domains raise it, by 25% of the default per distinct referring domain up to 10×, but only after 5 pages and while at most 20% of its pages are near-duplicates (MinHash, `shingle.rs`).
+- **OPIC.** Seeds start with 1.0 cash; a page splits its cash among its links, a cross-domain link getting a double share. Cash picks the tier, and a URL found again with more cash moves up.
+- **Sitemaps.** `Sitemap:` lines in robots.txt are fetched as their own queue entries (same registrable domain only, one level of index nesting). `.xml` and `.xml.gz` are parsed as a stream, capped at 10 MiB decompressed and 10,000 entries per file, 10 files per domain.
+- **Recrawl.** ETag, Last-Modified, content hash and fetch time are kept per URL. `--recrawl` queues every known page again with `If-None-Match`/`If-Modified-Since`; a `304` is recorded as unchanged and its body is never sent.
+- **Politeness.** robots.txt per host (RFC 9309; 5 redirects; unreachable means disallow, host given up after 3 failures), one request per host at a time, then `max(1 s, Crawl-delay)`; hosts asking over 60 s are skipped. `429`/`503` wait for `Retry-After` (cap 10 min). Per-IP limits, SSRF checks on every address, DoH, and optional Web Bot Auth signing as in the census. Redirects are queued, not followed, so each target passes its own robots.txt and budget.
+- **Our outage is not their fault.** When a request fails and no server has answered since it started, the crawler checks whether servers that answered before are still reachable. If not, the URL goes back without costing a try and the crawl pauses (5 s, doubling to 60 s), then probes with one request at a time. I added this after a live run hit a network drop: requests stalled in DNS, and the crawler started giving up on healthy hosts.
+- **Stopping.** Ctrl+C, Ctrl+Break or SIGTERM: nothing new starts, running requests get 10 s, the rest are put back, and the output and store are synced.
+
+**Live run.** 2026-12-20, 30 seeds (wikipedia.org, mozilla.org, python.org, gov.uk, arxiv.org, ...), 64 requests in flight, budget 60 pages per domain, DoH, unsigned. I ran it for 60 s, stopped it with Ctrl+C, resumed for 60 s, stopped it again, then resumed for 300 more page requests.
+
+| | |
+|---|---|
+| Page requests | 3,086 in 3 runs (about 24/s while running) |
+| Lines in `pages.jsonl` | 3,074, no URL repeated |
+| Registrable domains reached | 1,007 |
+| Link depth | 0: 47, 1: 856, 2: 1,145, 3: 788, 4: 218, 5: 20 |
+| Statuses | 200: 2,357; redirects: 620; 403: 81; 404: 12 |
+| Host-seconds with two requests to one host | 0 |
+| Ctrl+C to exit | 9.0 s and 10.2 s (64 requests were running) |
+| State on disk | 19 MB |
+
+The first live run, before the outage check existed, stalled after 40 s with every request waiting on DNS, and the connection itself was down. I cannot tell whether the crawl's own load caused the drop; the crawl now survives it either way, and a test takes its fixture server down for 8 s mid-crawl.
+
+Tests (`deep/tests.rs`, `frontier/tests.rs`) run against local servers: multi-hop discovery and depth limit, strict per-host spacing, the budget cap on an endless site, trap rejection, gzip sitemap indexes with CDATA, `304` recrawl, Retry-After, canonical duplicates, bot walls, unreachable robots.txt, the network outage, Ctrl+C draining, `--max-pages` as a pause, lease recovery after a stop, and 25 simulated crashes plus 5 real process kills with nothing lost or repeated.
+
+Limits: robots.txt rules are cached in memory, so a resumed run fetches them again (fine under RFC 9309, but wasteful: in the 300-page resume it made 1,020 robots.txt requests). The deep crawler writes no `escalate.jsonl` yet, so its NEEDS_JS pages are not rendered by cdp-escalator. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
+
 ## Live Inspector API
 
 `drum-frontier serve` (feature `serve`; the Docker image installs it as `web-kernel`) runs one URL through the crawler's own modules and streams each stage as Server-Sent Events. My [site](https://ktsomani.github.io) has a front end for it.
@@ -230,7 +273,7 @@ An end-to-end test runs the census against nine local fixture sites. It checks r
 ## Reproduce
 
 ```sh
-# Rust: 253 tests with all features; 82 in the default build
+# Rust: 291 tests with all features; 82 in the default build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
@@ -255,7 +298,8 @@ Needs Rust, Node ≥ 22, npm and `openssl` (for the throwaway signing key, creat
 
 ```
 crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signing, stream, classify), inspect (SSE API),
-                        census/ (signals, report), politeness, shingle, net_guard, CLI
+                        census/ (signals, report), frontier/ (Mercator tiers on fjall, leases, budgets, sitemaps),
+                        deep (resumable crawl), politeness, shingle, net_guard, CLI
 cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOCKED through
 scripts/                run_hybrid_bench.sh, fixture-server.mjs
 docs/census-100k.md     what the 100,000-domain census found

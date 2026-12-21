@@ -21,3 +21,9 @@ The system today is one process with one coordinator task that owns all state (D
 - Bot walls are never rendered or retried around. The domain is dropped after 2.
 
 **Known gaps at this size.** URL scoring has no notion of boilerplate (login, cart, legal pages), which took 10% of non-root fetches in the 2,000-domain run. Robots.txt fetch failures disallow the host for 10 minutes rather than retrying sooner. Text extraction in the crawler is a small purpose-built scanner, not a full HTML parser. Crawls are only verified on Windows.
+
+**The deep crawler at this size.** One process owns the fjall store, and one task owns the frontier; fetches run as tasks around it. That task's work per page is a few small writes in one atomic batch, so the network and politeness limits are reached first. The next steps would be:
+
+- Persist robots.txt rules per host, so resumed runs do not fetch them again.
+- Shard the frontier by host hash across processes, each with its own store, which keeps per-host politeness local to one owner.
+- Let the Bloom filter grow during a run. It is sized at start for max(10M, twice the seen-set), so a single run far past that has more false positives. They cost a read of the seen-set on disk, never a skipped URL, but the reads add up.

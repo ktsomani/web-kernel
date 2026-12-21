@@ -9,6 +9,9 @@
 //! - [`census`] (feature `census`): one polite pass over a Tranco list,
 //!   with [`politeness`] (DNS cache, per-IP limiter) and [`shingle`]
 //!   (MinHash near-duplicate sketches).
+//! - [`deep`] (feature `deep`): a resumable multi-hop crawl over
+//!   [`frontier`], a disk-backed Mercator frontier with leases and
+//!   per-domain budgets.
 //! - [`net_guard`]: the SSRF address check shared by `serve` and `census`.
 
 #[cfg(feature = "census")]
@@ -16,6 +19,10 @@ pub mod census;
 #[cfg(feature = "crawl")]
 pub mod crawl;
 pub mod drum;
+#[cfg(feature = "deep")]
+pub mod deep;
+#[cfg(feature = "deep")]
+pub mod frontier;
 #[cfg(feature = "serve")]
 pub mod inspect;
 pub mod net_guard;

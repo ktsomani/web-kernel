@@ -42,6 +42,9 @@ options:
                                coverage bonus); for A/B comparisons
   --no-revisit                 only follow links; do not re-queue URLs
                                fetched by earlier runs in --out
+
+With --state-dir DIR, `crawl` is the resumable deep crawler instead, with
+other options: drum-frontier crawl --state-dir DIR --help
 ";
 
 pub fn main(args: &[String]) -> ExitCode {

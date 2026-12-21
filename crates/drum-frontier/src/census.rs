@@ -280,18 +280,18 @@ impl Shared {
 /// The DNS cache over the configured upstream. If public resolvers cannot
 /// be reached at all (a network that blocks them), say so and use the
 /// system's rather than record every domain as unresolvable.
-async fn open_dns(cfg: &CensusConfig) -> io::Result<(DnsCache, DnsMode)> {
-    let cache = || DnsCache::new(cfg.dns_cache_entries, cfg.dns_timeout);
-    if cfg.dns_mode != DnsMode::System {
-        let upstream = Upstream::new(cfg.dns_mode, cfg.dns_timeout).map_err(io::Error::other)?;
+pub(crate) async fn open_dns(mode: DnsMode, entries: usize, timeout: Duration) -> io::Result<(DnsCache, DnsMode)> {
+    let cache = || DnsCache::new(entries, timeout);
+    if mode != DnsMode::System {
+        let upstream = Upstream::new(mode, timeout).map_err(io::Error::other)?;
         for probe in ["cloudflare.com", "wikipedia.org", "example.com"] {
-            if upstream.query(probe, cfg.dns_timeout).await.result.is_ok() {
-                return Ok((cache().with_upstream(upstream), cfg.dns_mode));
+            if upstream.query(probe, timeout).await.result.is_ok() {
+                return Ok((cache().with_upstream(upstream), mode));
             }
         }
         eprintln!(
             "warning: public DNS over {} is unreachable from here; using the system resolver",
-            cfg.dns_mode.as_str()
+            mode.as_str()
         );
     }
     Ok((cache(), DnsMode::System))
@@ -380,7 +380,7 @@ struct Home {
     truncated: bool,
 }
 
-fn error_kind(e: &reqwest::Error) -> &'static str {
+pub(crate) fn error_kind(e: &reqwest::Error) -> &'static str {
     let mut chain = e.to_string().to_ascii_lowercase();
     let mut src = std::error::Error::source(e);
     while let Some(s) = src {
@@ -973,7 +973,7 @@ pub async fn run(cfg: CensusConfig) -> io::Result<CensusSummary> {
     let total = Some(count_rows(&cfg.input, cfg.limit)?);
 
     let concurrency = cfg.concurrency.max(1);
-    let (dns, dns_mode) = open_dns(&cfg).await?;
+    let (dns, dns_mode) = open_dns(cfg.dns_mode, cfg.dns_cache_entries, cfg.dns_timeout).await?;
     let shared = Arc::new(Shared::new(cfg, dns, dns_mode)?);
 
     // Writer thread: the only owner of results.jsonl.
