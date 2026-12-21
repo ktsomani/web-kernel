@@ -684,3 +684,42 @@ fn disallowed_urls_do_not_use_up_the_budget() {
     assert_eq!(f.budget_of("a.test").unwrap(), (5, 5));
     assert_eq!((f.stats.robots_disallowed, f.stats.over_budget), (20, 0));
 }
+
+#[test]
+fn every_spelling_of_a_url_is_fetched_once() {
+    let dir = Dir::new();
+    let mut f = dir.open(cfg());
+    let mut fetched = Vec::new();
+    for spelling in [
+        "https://a.test/",
+        "https://info@a.test/",
+        "https://user:secret@a.test/",
+        "https://a.test:443/",
+        "https://A.test./",
+        "https://a.test/?",
+        "https://a.test/#top",
+        "https://a.test/x?",
+        "https://me@a.test/x",
+        "https://a.test/x?utm_source=q",
+    ] {
+        seed(&mut f, spelling);
+        f.commit().unwrap();
+        loop {
+            match f.next(Instant::now()).unwrap() {
+                Turn::Fetch(e) => {
+                    fetched.push(e.url.clone());
+                    f.finish(&e).unwrap();
+                    f.release(e.slot, Instant::now(), Duration::ZERO).unwrap();
+                }
+                Turn::Robots { slot, .. } => {
+                    let day = Duration::from_secs(86_400);
+                    f.set_rules(slot, RobotsRules::allow_all(), Instant::now(), day);
+                    f.release(slot, Instant::now(), Duration::ZERO).unwrap();
+                }
+                Turn::Wait(_) => {}
+                Turn::Empty => break,
+            }
+        }
+    }
+    assert_eq!(fetched, ["https://a.test/", "https://a.test/x"]);
+}

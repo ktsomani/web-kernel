@@ -553,6 +553,17 @@ impl Frontier {
             Some(p) => format!("{}:{p}", url.host()),
             None => url.host().to_owned(),
         };
+        let path = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_owned(),
+        };
+        // Queues keep a URL in parts. If the parts do not make the same URL
+        // again, it would be tracked under one name and fetched under
+        // another, perhaps twice.
+        if format!("{}://{name}{path}", parsed.scheme()) != url.as_str() {
+            self.stats.rejected += 1;
+            return Ok(Offer::Rejected("spelling"));
+        }
         let host_id = id_of(&name);
         let generation = self.generation;
         let h = self.host(host_id)?;
@@ -612,10 +623,6 @@ impl Frontier {
                 };
                 (tier, 0)
             }
-        };
-        let path = match parsed.query() {
-            Some(q) => format!("{}?{q}", parsed.path()),
-            None => parsed.path().to_owned(),
         };
         let item = Item {
             path,

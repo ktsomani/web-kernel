@@ -26,6 +26,18 @@ const CALENDAR_WORDS: &[&str] = &[
 
 /// Drop `ref=` from an already normalized URL.
 pub fn canonical(u: NormalizedUrl) -> Result<NormalizedUrl, NormError> {
+    // `https://info@example.com/`: a mistyped address, or credentials we
+    // must not use. Either way the page is the one without them.
+    if u.as_str().contains('@') {
+        if let Ok(mut bare) = Url::parse(u.as_str()) {
+            if (!bare.username().is_empty() || bare.password().is_some())
+                && bare.set_username("").is_ok()
+                && bare.set_password(None).is_ok()
+            {
+                return canonical(normalize(bare.as_str())?);
+            }
+        }
+    }
     let Some((head, query)) = u.as_str().split_once('?') else {
         return Ok(u);
     };

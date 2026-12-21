@@ -1202,3 +1202,39 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_refuses_is_left_alone_and_its_neighbours_asked_less() {
+    fn refusing(after: usize) -> impl Fn(&str, Option<&str>) -> Reply + Send + Sync + 'static {
+        let hits = AtomicUsize::new(0);
+        move |path, _| {
+            if path == "/robots.txt" {
+                return plain(404, "");
+            }
+            if hits.fetch_add(1, Ordering::SeqCst) >= after {
+                return plain(403, "no");
+            }
+            let links: Vec<String> = (0..30).map(|i| format!("/{i}")).collect();
+            let links: Vec<&str> = links.iter().map(String::as_str).collect();
+            html(page(path, &links))
+        }
+    }
+    // One network, three sites; the third is happy with us.
+    let a = Server::start("127.0.0.1", refusing(3)).await;
+    let b = Server::start("127.0.0.2", refusing(3)).await;
+    let c = Server::start("127.0.0.3", refusing(usize::MAX)).await;
+    let dir = Dir::new();
+    let mut cfg = dir.config(&[&a, &b, &c].map(|s| format!("{}/", s.base)));
+    cfg.max_pages = Some(30);
+    let s = run(cfg).await;
+    let pages = |s: &Server| s.paths().iter().filter(|p| *p != "/robots.txt").count();
+    assert_eq!((pages(&a), pages(&b)), (8, 8), "three pages, five refusals");
+    assert_eq!(s.hosts_dropped, 2);
+    let log = c.log();
+    let gap = |w: &[Req]| w[1].start.saturating_duration_since(w[0].end);
+    let last = gap(&log[log.len() - 2..]);
+    assert!(
+        last >= Duration::from_millis(400),
+        "ten times the pause: {last:?}"
+    );
+}

@@ -26,7 +26,8 @@
 //! that answer `429`/`503` wait as long as they ask. Redirects are not
 //! followed but queued, so their target gets its own robots.txt check,
 //! budget and turn. Bot walls are recorded and never retried, and a domain
-//! that keeps showing them is left alone.
+//! that keeps showing them is left alone. So is a host that answers `403`
+//! five times running, and its network is then asked less often.
 //!
 //! Failures are only held against a host while we are online. When a
 //! request fails and no server has answered for a moment, the crawler
@@ -205,6 +206,12 @@ const MAX_SITEMAP_NESTING: u32 = 1;
 /// Failures in a row after which a host is given up.
 const MAX_HOST_FAILURES: u32 = 5;
 const MAX_ROBOTS_FAILURES: u32 = 3;
+/// `401`, `403` or `451` in a row after which a host is left alone.
+const MAX_REFUSALS: u32 = 5;
+/// Hosts of one network that did so before the others there are asked less
+/// often, by this factor: one hoster often stands behind many names.
+const REFUSING_HOSTS: u32 = 2;
+const REFUSED_SLOWDOWN: u32 = 10;
 /// Bot walls after which a host is left alone.
 const MAX_WALLS: u32 = 3;
 const MAX_RETRY_AFTER: u64 = 600;
@@ -331,6 +338,7 @@ struct Got {
     headers: Vec<(String, String)>,
     /// Set for `2xx` HTML.
     page: Option<Box<Page>>,
+    ip: IpAddr,
     timing: Timing,
     /// WARC records of the exchange, if wanted.
     warc: Vec<u8>,
@@ -527,6 +535,7 @@ impl Net {
             status,
             headers: std::mem::take(&mut resp.inner.headers),
             page,
+            ip: resp.ip,
             timing,
             warc,
             rendered: None,
@@ -604,6 +613,20 @@ fn position(f: &Frontier) -> io::Result<Position> {
     })
 }
 
+/// The /24 of an IPv4 address or the /48 of an IPv6 one.
+fn network(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            IpAddr::from([a, b, c, 0])
+        }
+        IpAddr::V6(v6) => {
+            let [a, b, c, ..] = v6.segments();
+            IpAddr::from([a, b, c, 0, 0, 0, 0, 0])
+        }
+    }
+}
+
 /// Milliseconds with two decimals.
 fn ms(d: Duration) -> f64 {
     (d.as_secs_f64() * 100_000.0).round() / 100.0
@@ -645,6 +668,9 @@ struct Crawler {
     failures: HashMap<String, u32>,
     robots_failures: HashMap<String, u32>,
     walls: HashMap<String, u32>,
+    refusals: HashMap<String, u32>,
+    /// Hosts given up for refusing us, by network.
+    refusing: HashMap<IpAddr, u32>,
     /// While offline: until when to start nothing, and the pause so far.
     offline: Option<(Instant, Duration)>,
     stats: DeepStats,
@@ -728,6 +754,8 @@ pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Resul
         failures: HashMap::new(),
         robots_failures: HashMap::new(),
         walls: HashMap::new(),
+        refusals: HashMap::new(),
+        refusing: HashMap::new(),
         offline: None,
         stats: DeepStats::default(),
         cfg,
@@ -1398,6 +1426,31 @@ impl Crawler {
         }
         self.failures.remove(&entry.host);
 
+        let net = network(got.ip);
+        match got.status {
+            401 | 403 | 451 => {
+                let n = self.refusals.entry(entry.host.clone()).or_default();
+                *n += 1;
+                if *n >= MAX_REFUSALS {
+                    self.refusals.remove(&entry.host);
+                    *self.refusing.entry(net).or_default() += 1;
+                    // First: it commits, and this step is not complete yet.
+                    self.drop_host(entry.slot)?;
+                }
+            }
+            200..=299 | 304 => drop(self.refusals.remove(&entry.host)),
+            _ => {}
+        }
+        let refused = self
+            .refusing
+            .get(&net)
+            .is_some_and(|n| *n >= REFUSING_HOSTS);
+        let pause = if refused {
+            pause * REFUSED_SLOWDOWN
+        } else {
+            pause
+        };
+
         let mut line = self.line(entry, Some(&got));
         match got.status {
             304 => {
@@ -1428,7 +1481,7 @@ impl Crawler {
                 }
             }
             200..=299 => match got.page.take() {
-                Some(page) => return self.html(entry, got, *page, line),
+                Some(page) => return Ok(self.html(entry, got, *page, line)?.max(pause)),
                 None => {
                     line.insert("class".into(), json!("NOT_HTML"));
                 }
