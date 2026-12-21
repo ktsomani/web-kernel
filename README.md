@@ -68,9 +68,9 @@ cargo run --release -p drum-frontier --features deep -- crawl --state-dir farm-s
 | every endless site stops at exactly 50 pages | 50 to 50 pages on 600 sites in 6 crawls | pass |
 | no request to a disallowed URL | 0 | pass |
 | never two requests at once to one host | at most 1 | pass |
-| peak memory of the crawler under 450 MB, in any run | 213 MB resident, 311 MB private | pass |
+| peak memory of the crawler under 450 MB, in any run | 187 MB resident, 185 MB private | pass |
 | over 80% of rendered shells give text | 100.0% of 250 | pass |
-| rendering adds under 15% wall time | +1.9% (81 s against 80 s) | pass |
+| rendering adds under 15% wall time | +0.8% (80 s against 80 s) | pass |
 | over 90% of conditional requests answered 304 | 100.0% of 48,775 (91.0% of all page requests) | pass |
 | no record twice after 2 Ctrl+C stops | 53,400 rows, 53,400 URLs | pass |
 | no ordinary page lost after 2 Ctrl+C stops | 0 of 45,000 missing | pass |
@@ -80,23 +80,23 @@ cargo run --release -p drum-frontier --features deep -- crawl --state-dir farm-s
 |  | with rendering | without | recrawl |
 |---|---|---|---|
 | page requests | 53,700 | 53,700 | 53,575 |
-| wall time | 83 s | 80 s | 33 s |
-| 95% of pages in after | 72 s | 25 s | 19 s |
-| pages/s, busiest 10 s | 916 | 2,434 | 2,902 |
-| first byte p50 / p95 / p99 | 2.7 / 11.5 / 19.6 ms | 3.0 / 9.8 / 14.5 ms | 1.9 / 7.8 / 11.2 ms |
-| whole request p50 / p95 / p99 | 3.1 / 12.4 / 32.0 ms | 3.2 / 10.3 / 18.9 ms | 1.9 / 8.2 / 13.2 ms |
-| peak RSS, crawler | 188 MB | 206 MB | 184 MB |
-| peak private memory, crawler | 289 MB | 297 MB | 276 MB |
-| peak RSS, Chromium | 1,500 MB | 0 MB | 0 MB |
+| wall time | 80 s | 80 s | 32 s |
+| 95% of pages in after | 29 s | 21 s | 18 s |
+| pages/s, busiest 10 s | 2,028 | 2,664 | 2,926 |
+| first byte p50 / p95 / p99 | 1.7 / 6.4 / 10.1 ms | 2.3 / 7.3 / 11.4 ms | 1.7 / 8.2 / 10.9 ms |
+| whole request p50 / p95 / p99 | 1.9 / 6.8 / 12.6 ms | 2.5 / 7.8 / 16.6 ms | 1.8 / 8.3 / 11.1 ms |
+| peak RSS, crawler | 187 MB | 180 MB | 184 MB |
+| peak private memory, crawler | 185 MB | 178 MB | 180 MB |
+| peak RSS, Chromium | 636 MB | 0 MB | 0 MB |
 | peak open sockets | 502 | 500 | 500 |
-| peak `TIME_WAIT` | 1,290 | 1,560 | 684 |
+| peak `TIME_WAIT` | 1,181 | 1,523 | 678 |
 
-> i7-1355U laptop, 8 GB RAM (about 1.1 GB free), on battery, Windows 11, 21 December 2026, commit `9bcca8a`. 256 requests in flight, 100 ms between requests to a host (1 s, the live minimum, would measure waiting).
+> i7-1355U laptop, 8 GB RAM (about 1.5 GB free), on mains power, Windows 11, 21 December 2026, commit `705a0f9`. 256 requests in flight, 100 ms between requests to a host (1 s, the live minimum, would measure waiting).
 
-- **Rendering is not free.** Total time hides that, because each run ends with a minute of tarpits timing out. 95% of pages were in after 46 s on average with rendering (72, 36 and 31 s) against 24 s without: the crawler and Chromium share twelve threads, and Chromium alone took up to 1.5 GB. On the live web, where the network sets the pace, this matters far less.
+- **Rendering is not free.** Total time hides that, because each run ends with a minute of tarpits timing out. 95% of pages were in after 29 s with rendering against 21 s without (means of three runs each): the crawler and Chromium share twelve threads. In an earlier run on battery with less free memory it was 46 s against 24 s, and Chromium alone took up to 1.5 GB. On the live web, where the network sets the pace, this matters far less.
 - **Budgets do the work, not URL rules.** The farm's endless sites mostly use URLs that look harmless. Links from other sites raise a budget, up to 10 times; nothing on the farm links to its traps. A ring of trap sites linking to each other would earn more than 50 pages each, though never without limit.
 - **Exact counts found a bug.** Runs differed by one page in 53,700. URLs that robots.txt forbids held places in their site's budget until their turn came, and once crowded out a page. All six runs now agree.
-- **mimalloc, the default allocator, costs memory.** One run each, same speed: 250 MB of private memory against 147 MB with Windows' own allocator on 20,000 farm pages, and 483 MB against 204 MB on 400 live pages. Build with `--no-default-features --features deep` for the smaller figure.
+- **The allocator held more memory than the crawl.** With mimalloc, the default until then, this benchmark peaked at 311 MB of private memory; with Windows' own allocator, 185 MB. On 400 live pages it was 483 MB against 204 MB (one run each). mimalloc was no faster, so it is now off by default (`--features mimalloc`). Linux and macOS are not measured.
 
 `-Benchmark B -Tranco tranco.csv` runs a live crawl of 25,000 pages from the top 500 Tranco domains and reports the same figures. It has been tried with 400 pages; there is no full result yet.
 
@@ -115,7 +115,7 @@ What the sites said about AI crawlers is in the [write-up](docs/census-100k.md).
 
 ## v1 pipeline
 
-DRUM deduplication on disk (IRLbot), with 3 library dependencies in the default build. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP.
+DRUM deduplication on disk (IRLbot), with 3 dependencies in the default build. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP.
 
 ```mermaid
 flowchart LR
@@ -329,7 +329,7 @@ Tests (`deep/tests.rs`, `frontier/tests.rs`) run against local servers: multi-ho
 
 robots.txt files are kept in the frontier for up to 24 hours, as fetched, so a resumed run neither asks for them again nor misses a change of user agent. From two copies of one saved crawl (one run each, 30 s and then Ctrl+C), a resume without this made 291 page requests and 1,023 for robots.txt; with it, 711 and 79.
 
-Limits: Memory was about 300 MB in the first run and about 490 MB in the resumed ones, not counting Chromium. Most of it is held by the mimalloc allocator rather than by the crawl; see the trap farm section. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
+Limits: Memory in that run was 300 to 490 MB, not counting Chromium, with the mimalloc allocator that was the default then; see the trap farm section. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
 
 ## Live Inspector API
 
@@ -394,7 +394,7 @@ The same top 5,000 Tranco domains (`YZQXG`), one laptop and home connection, 200
 | Timeouts | 8.7% | 6.1% |
 | `TIME_WAIT` peak | 4,266 | 4,459 |
 
-- **mimalloc costs memory here.** v2 with the Windows allocator (`--no-default-features --features census`, one run) peaked at 259 MB, with the same DNS error rate.
+- **mimalloc costs memory here.** v2 with the Windows allocator, now the default, peaked at 259 MB in one run, with the same DNS error rate.
 - **Speed is within the noise of the network.** The two v2 runs took 90 s and 70 s. The DNS gain is steadier: 105 domains that the ISP's resolver sent to a dead address resolved normally in v2.
 - **Streaming did not lower the peak.** Page bodies were not what filled memory, and what does is not yet known.
 - **Classifications agree** on 99.4% of pages fetched by both, the same as between two v1 runs. On 30 of 2,707 pages (1.1%) v2 consistently reads more text: v1 dropped everything after a stray quote inside a tag.
