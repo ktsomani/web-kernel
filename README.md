@@ -2,7 +2,120 @@
 
 [![CI](https://github.com/ktsomani/web-kernel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ktsomani/web-kernel/actions/workflows/ci.yml)
 
-`web-kernel` is a single-node web crawler built around a zero-database Rust frontier, **`drum-frontier`**: IRLbot-style DRUM deduplication on disk, with 3 library dependencies in its default build (the binary adds an optional allocator). It crawls politely (robots.txt, `noindex`, one request in flight per host, per-domain budgets, signed requests) and classifies every page. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP; pages behind bot walls are never rendered.
+`web-kernel` is a polite web crawler for one machine, written in Rust. It comes in two generations that share their parsing, robots.txt, signing and classification code:
+
+- **v1**: a single-run crawl on a hand-built deduplicator (DRUM), and a **census** that visited 100,000 domains once each in 24.5 minutes.
+- **v2**: a deep crawl that follows links for as long as you let it, survives being killed, and keeps its footing on a hostile web.
+
+| | v1 `crawl --out`, `census` | v2 `crawl --state-dir` |
+|---|---|---|
+| Purpose | one bounded crawl; one visit per domain | many hops, many runs, recrawls |
+| URLs seen | DRUM: sorted disk buckets, merged in batches | Bloom filter over an LSM store ([fjall](https://github.com/fjall-rs/fjall)) |
+| Frontier | one scheduler in memory | Mercator: four priority tiers on disk, up to 1,024 per-host queues in memory |
+| After a crash | the census skips finished domains | URL leases and an output outbox: every page is written exactly once |
+| Traps | URL shape rules; 50 pages per domain, 25 more per linking domain | stricter rules; 100 pages, 25 more per linking domain, but only while few pages are near-duplicates |
+| Priority | URL shape and depth, hosts seen least first | OPIC cash, seeds and sitemaps first |
+| JavaScript | list for `cdp-escalator` (TypeScript) | headless Chromium in the crawl, with a budget per domain |
+| Output | JSON lines | Zstd Parquet, WARC 1.1 or JSON lines |
+| Latency | not measured | p50 / p95 / p99 for DNS, TLS, first byte, total |
+
+Both obey robots.txt (RFC 9309) and `noindex`, send one request at a time to a host, can sign requests (Web Bot Auth), and never try to get past a bot wall. The census and v2 also refuse private addresses; the v1 `crawl` does not, so give it only seeds you trust.
+
+```mermaid
+flowchart LR
+    S[seeds, links,<br/>sitemaps, redirects] --> T{trap rules,<br/>seen?, budget}
+    T -->|new, within budget| F[(front queues<br/>4 tiers on disk)]
+    F -->|by weight| B[back queues<br/>one per host, min-heap<br/>on next allowed time]
+    B -->|lease| H[HTTP fetch<br/>robots.txt, per-IP limit,<br/>conditional GET]
+    H --> C{classify}
+    C -->|JavaScript shell,<br/>within budget| J[Chromium pool<br/>behind guarded proxy]
+    J --> C
+    C -->|links, OPIC cash| T
+    C -->|record + end of lease,<br/>one atomic write| O[(outbox)]
+    O --> W[writer thread<br/>Parquet / WARC]
+```
+
+*v2. The v1 pipeline is [drawn below](#v1-pipeline).*
+
+## Try it
+
+```powershell
+# v1: census of the first 1,000 domains of a Tranco list (https://tranco-list.eu)
+cargo run --release -p drum-frontier --features census -- census --input tranco.csv --limit 1000 --out census-out
+
+# v2: a live deep crawl; run it again to continue
+cargo run --release -p drum-frontier --features deep -- crawl --state-dir crawl-state --max-pages 1000 https://www.rust-lang.org
+
+# v2 against the trap farm, offline: every table in the next section (Windows, about 20 minutes)
+powershell -ExecutionPolicy Bypass -File benchmarks/run_v2_bench.ps1
+```
+
+On Linux or macOS, start the farm and point a crawl at it by hand:
+
+```sh
+cargo run --release -p drum-frontier --features deep --example trap_farm -- --seeds-out seeds.txt &
+cargo run --release -p drum-frontier --features deep -- crawl --state-dir farm-state --seeds seeds.txt \
+  --test-farm 127.0.0.1:8077 --test-farm-delay-ms 100 --default-domain-budget 50
+```
+
+## v2 on a hostile web: the trap farm
+
+`examples/trap_farm` serves 500 made-up sites from one local port: 60% ordinary interlinked sites with sitemaps, 10% endless agendas and shop filters, 10% near-duplicates that differ in a ray ID and a time, and 5% each of tarpits (10 bytes a second), redirect chains and loops, script-only shells, and rate-limited sites with forbidden areas. It is deterministic, so what a perfect crawl fetches is known beforehand, and it keeps its own log of what it was asked. Full report: [benchmarks/results/trap-farm.md](benchmarks/results/trap-farm.md).
+
+| check | measured |  |
+|---|---|---|
+| at least 50,000 page requests | 53,700 | pass |
+| every endless site stops at exactly 50 pages | 50 to 50 pages on 600 sites in 6 crawls | pass |
+| no request to a disallowed URL | 0 | pass |
+| never two requests at once to one host | at most 1 | pass |
+| peak memory of the crawler under 450 MB, in any run | 213 MB resident, 311 MB private | pass |
+| over 80% of rendered shells give text | 100.0% of 250 | pass |
+| rendering adds under 15% wall time | +1.9% (81 s against 80 s) | pass |
+| over 90% of conditional requests answered 304 | 100.0% of 48,775 (91.0% of all page requests) | pass |
+| no record twice after 2 Ctrl+C stops | 53,400 rows, 53,400 URLs | pass |
+| no ordinary page lost after 2 Ctrl+C stops | 0 of 45,000 missing | pass |
+| no ordinary page lost without a stop | 0 of 45,000 missing | pass |
+| budgets hold across the stops | 50 on every endless site | pass |
+
+|  | with rendering | without | recrawl |
+|---|---|---|---|
+| page requests | 53,700 | 53,700 | 53,575 |
+| wall time | 83 s | 80 s | 33 s |
+| 95% of pages in after | 72 s | 25 s | 19 s |
+| pages/s, busiest 10 s | 916 | 2,434 | 2,902 |
+| first byte p50 / p95 / p99 | 2.7 / 11.5 / 19.6 ms | 3.0 / 9.8 / 14.5 ms | 1.9 / 7.8 / 11.2 ms |
+| whole request p50 / p95 / p99 | 3.1 / 12.4 / 32.0 ms | 3.2 / 10.3 / 18.9 ms | 1.9 / 8.2 / 13.2 ms |
+| peak RSS, crawler | 188 MB | 206 MB | 184 MB |
+| peak private memory, crawler | 289 MB | 297 MB | 276 MB |
+| peak RSS, Chromium | 1,500 MB | 0 MB | 0 MB |
+| peak open sockets | 502 | 500 | 500 |
+| peak `TIME_WAIT` | 1,290 | 1,560 | 684 |
+
+> i7-1355U laptop, 8 GB RAM (about 1.1 GB free), on battery, Windows 11, 21 December 2026, commit `9bcca8a`. 256 requests in flight, 100 ms between requests to a host (1 s, the live minimum, would measure waiting).
+
+- **Rendering is not free.** Total time hides that, because each run ends with a minute of tarpits timing out. 95% of pages were in after 46 s on average with rendering (72, 36 and 31 s) against 24 s without: the crawler and Chromium share twelve threads, and Chromium alone took up to 1.5 GB. On the live web, where the network sets the pace, this matters far less.
+- **Budgets do the work, not URL rules.** The farm's endless sites mostly use URLs that look harmless. Links from other sites raise a budget, up to 10 times; nothing on the farm links to its traps. A ring of trap sites linking to each other would earn more than 50 pages each, though never without limit.
+- **Exact counts found a bug.** Runs differed by one page in 53,700. URLs that robots.txt forbids held places in their site's budget until their turn came, and once crowded out a page. All six runs now agree.
+- **mimalloc, the default allocator, costs memory.** One run each, same speed: 250 MB of private memory against 147 MB with Windows' own allocator on 20,000 farm pages, and 483 MB against 204 MB on 400 live pages. Build with `--no-default-features --features deep` for the smaller figure.
+
+`-Benchmark B -Tranco tranco.csv` runs a live crawl of 25,000 pages from the top 500 Tranco domains and reports the same figures. It has been tried with 400 pages; there is no full result yet.
+
+## v1 on the real web: 100,000 domains
+
+| | |
+|---|---|
+| Domains | 100,000 |
+| Time | 24.5 minutes, 68 domains/s |
+| Peak memory | 339 MB |
+| Servers contacted | 57,410 IP addresses |
+| Answered for robots.txt | 61,192 |
+| Homepage answered | 74,265 |
+
+What the sites said about AI crawlers is in the [write-up](docs/census-100k.md). How the census got faster and steadier with v2's networking is in [v1 against v2](#v1-against-v2-5000-domains).
+
+## v1 pipeline
+
+DRUM deduplication on disk (IRLbot), with 3 library dependencies in the default build. Pages that need JavaScript go to **`cdp-escalator`**, a TypeScript renderer that drives headless Chromium over raw CDP.
 
 ```mermaid
 flowchart LR
@@ -21,7 +134,7 @@ flowchart LR
     H --> R[escalated_results.jsonl]
 ```
 
-## Benchmarks
+## v1 benchmarks
 
 Every number below is copied from command output on this machine; nothing is estimated.
 
@@ -216,7 +329,7 @@ Tests (`deep/tests.rs`, `frontier/tests.rs`) run against local servers: multi-ho
 
 robots.txt files are kept in the frontier for up to 24 hours, as fetched, so a resumed run neither asks for them again nor misses a change of user agent. From two copies of one saved crawl (one run each, 30 s and then Ctrl+C), a resume without this made 291 page requests and 1,023 for robots.txt; with it, 711 and 79.
 
-Limits: Memory was about 300 MB in the first run and about 490 MB in the resumed ones, not counting Chromium; I have not looked into the difference. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
+Limits: Memory was about 300 MB in the first run and about 490 MB in the resumed ones, not counting Chromium. Most of it is held by the mimalloc allocator rather than by the crawl; see the trap farm section. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
 
 ## Live Inspector API
 
@@ -301,7 +414,7 @@ An end-to-end test runs the census against nine local fixture sites. It checks r
 ## Reproduce
 
 ```sh
-# Rust: 313 tests with all features (4 need Chrome or Chromium and skip without it); 82 in the default build
+# Rust: 315 tests with all features (4 need Chrome or Chromium and skip without it); 82 in the default build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
@@ -330,6 +443,8 @@ crates/drum-frontier/   url_norm, drum, crawl/ (robots, scheduler, delta, signin
                         deep (resumable crawl), js_tier (CDP), sink/ (Parquet, WARC),
                         telemetry, http, politeness, shingle, net_guard, CLI
 cdp-escalator/          TypeScript + Playwright: render NEEDS_JS, pass SOFT_BLOCKED through
+                        examples/trap_farm (hostile test web), examples/bench_report
+benchmarks/             run_v2_bench.ps1 and its results
 scripts/                run_hybrid_bench.sh, fixture-server.mjs
 docs/census-100k.md     what the 100,000-domain census found
 ARCHITECTURE.md         single-node limits and the path to 100M+ pages/day
