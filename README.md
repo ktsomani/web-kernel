@@ -98,7 +98,31 @@ cargo run --release -p drum-frontier --features deep -- crawl --state-dir farm-s
 - **Exact counts found a bug.** Runs differed by one page in 53,700. URLs that robots.txt forbids held places in their site's budget until their turn came, and once crowded out a page. All six runs now agree.
 - **The allocator held more memory than the crawl.** With mimalloc, the default until then, this benchmark peaked at 311 MB of private memory; with Windows' own allocator, 185 MB. On 400 live pages it was 483 MB against 204 MB (one run each). mimalloc was no faster, so it is now off by default (`--features mimalloc`). Linux and macOS are not measured.
 
-`-Benchmark B -Tranco tranco.csv` runs a live crawl of 25,000 pages from the top 500 Tranco domains and reports the same figures. It has been tried with 400 pages; there is no full result yet.
+## v2 on the live web: 25,000 pages
+
+Seeds: the first 500 domains of Tranco list `YZQXG`. DNS over HTTPS, Parquet output, 128 requests in flight, at least 1 s between requests to a host, 100 pages per domain to start with, rendering off. One run on the same laptop, on battery, over a home connection, 21 December 2026, commit `78e1fa8`. Full report: [benchmarks/results/live.md](benchmarks/results/live.md).
+
+| | |
+|---|---|
+| Page requests | 25,000 in 715 s (35.0/s; 68.5/s in the busiest 10 s) |
+| Pages written | 24,046, no URL twice; the other requests were retries |
+| Answered 200 | 19,093, from 2,312 hosts contacted |
+| Requests to one host within one second | at most 1 |
+| Peak memory | 398 MB resident, 387 MB private |
+| Peak open sockets / `TIME_WAIT` | 559 / 4,104 |
+| Parquet | 56.6 MB, 3.04 times smaller than uncompressed |
+
+| ms | p50 | p95 | p99 |
+|---|---|---|---|
+| DNS (uncached) | 397 | 1,685 | 3,883 |
+| TLS handshake | 308 | 1,613 | 3,740 |
+| First byte | 648 | 2,527 | 6,582 |
+| Whole request | 1,637 | 7,295 | 15,008 |
+
+- **The network and politeness set the pace, not the crawler.** The same binary fetches over 2,000 pages/s from the trap farm.
+- **Few connections are reused.** There were 29,355 TLS handshakes for 30,300 timed requests: with 1,024 hosts taking turns, a host usually comes round again after its idle connection has been closed (3 s). Keeping connections longer would save handshakes and cost sockets.
+
+Reproduce with `benchmarks/run_v2_bench.ps1 -Benchmark B -Tranco tranco.csv`.
 
 ## v1 on the real web: 100,000 domains
 
