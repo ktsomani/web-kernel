@@ -40,6 +40,7 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,8 @@ pub struct DeepConfig {
     /// no more than 24 hours.
     pub robots_ttl: Duration,
     pub request_timeout: Duration,
+    /// How long an unused connection is kept for its host's next turn.
+    pub idle_timeout: Duration,
     pub max_body_bytes: usize,
     /// How long to wait for running requests after a stop signal.
     pub drain: Duration,
@@ -141,6 +144,7 @@ impl DeepConfig {
             max_crawl_delay: Duration::from_secs(60),
             robots_ttl: Duration::from_secs(24 * 3600),
             request_timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(15),
             max_body_bytes: 1 << 20,
             drain: Duration::from_secs(10),
             progress: true,
@@ -240,7 +244,7 @@ struct Meter {
 
 impl Drop for Meter {
     fn drop(&mut self) {
-        self.timing.total = self.timing.dns + self.start.elapsed();
+        self.timing.total = self.timing.dns + self.timing.dns_wait + self.start.elapsed();
         self.latencies.lock().unwrap().record(&self.timing);
     }
 }
@@ -369,8 +373,9 @@ impl Net {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let dns_cached = self.dns.is_cached(host);
         let asked = Instant::now();
-        let ip = self.dns.lookup(host).await.map_err(|e| e.label())?[0];
-        let dns = asked.elapsed();
+        let (answer, dns_wait) = self.dns.lookup_timed(host).await;
+        let ip = answer.map_err(|e| e.label())?[0];
+        let dns = asked.elapsed().saturating_sub(dns_wait);
         let permit = self.ips.acquire(ip).await;
         let mut headers = vec![
             ("user-agent".to_owned(), self.user_agent.clone()),
@@ -411,6 +416,7 @@ impl Net {
         let meter = Meter {
             timing: Timing {
                 dns,
+                dns_wait,
                 dns_cached,
                 ..resp.timing
             },
@@ -498,7 +504,7 @@ impl Net {
         };
         // The meter stops here; its copy says how long it took.
         let mut timing = resp.meter.timing;
-        timing.total = timing.dns + resp.meter.start.elapsed();
+        timing.total = timing.dns + timing.dns_wait + resp.meter.start.elapsed();
         let warc = if self.warc {
             warc::exchange(&warc::Exchange {
                 url: &url,
@@ -688,7 +694,13 @@ pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Resul
             .unwrap_or("")
             .to_ascii_lowercase(),
         net: Arc::new(Net {
-            http: HttpClient::new(Arc::clone(&dns), sockets.clone(), dial, cfg.request_timeout)?,
+            http: HttpClient::new(
+                Arc::clone(&dns),
+                sockets.clone(),
+                dial,
+                cfg.request_timeout,
+                cfg.idle_timeout,
+            )?,
             dns,
             dial,
             ips: IpLimiter::new(cfg.ip),
@@ -943,6 +955,10 @@ impl Crawler {
             sockets: self.sockets.open() as u64,
             rss_bytes: (self.cfg.rss_now)(),
             dns: l.dns.percentiles(),
+            dns_wait: l.dns_wait.percentiles(),
+            dns_hits: self.net.dns.hits.load(Ordering::Relaxed),
+            dns_misses: self.net.dns.lookups.load(Ordering::Relaxed),
+            dns_expired: self.net.dns.expired.load(Ordering::Relaxed),
             tls: l.tls.percentiles(),
             ttfb: l.ttfb.percentiles(),
             total: l.total.percentiles(),

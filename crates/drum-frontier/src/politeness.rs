@@ -115,6 +115,8 @@ pub struct DnsCache {
     pub degraded_ms: AtomicU64,
     pub lookups: AtomicU64,
     pub hits: AtomicU64,
+    /// Lookups of names whose record had run out of time.
+    pub expired: AtomicU64,
     /// Second attempts after a timeout or resolver error.
     pub retries: AtomicU64,
 }
@@ -195,6 +197,7 @@ impl DnsCache {
             degraded_ms: AtomicU64::new(0),
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
+            expired: AtomicU64::new(0),
             retries: AtomicU64::new(0),
         }
     }
@@ -392,34 +395,49 @@ impl DnsCache {
         }
     }
 
-    async fn resolve_once(&self, host: &str) -> (Answer, Option<Duration>) {
+    async fn resolve_once(&self, host: &str, waited: &mut Duration) -> (Answer, Option<Duration>) {
+        let start = Instant::now();
         let _slot = self.slots.acquire().await.expect("never closed");
+        *waited += start.elapsed();
         let Reply { result, ttl } = self.upstream.query(host, self.timeout).await;
         (result.and_then(|ips| usable(ips, self.allow_private)), ttl)
     }
 
     /// Resolve `host`: usable addresses, IPv4 first, or why there are none.
     pub async fn lookup(&self, host: &str) -> Answer {
+        self.lookup_timed(host).await.0
+    }
+
+    /// [`lookup`](Self::lookup), and how much of its time was spent waiting
+    /// for a free lookup slot or for a sick resolver to recover, before
+    /// anyone was asked.
+    pub async fn lookup_timed(&self, host: &str) -> (Answer, Duration) {
+        let mut waited = Duration::ZERO;
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         if self.made_up {
             let [a, b, c, ..] = xxh3_64(host.as_bytes()).to_le_bytes();
-            return Ok(Arc::from([IpAddr::from([127, a, b, c | 1])]));
+            return (Ok(Arc::from([IpAddr::from([127, a, b, c | 1])])), waited);
         }
         if let Some(a) = self.cached(&host) {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return a;
+            return (a, waited);
         }
         self.lookups.fetch_add(1, Ordering::Relaxed);
+        if self.inner.lock().unwrap().map.contains_key(&host) {
+            self.expired.fetch_add(1, Ordering::Relaxed);
+        }
         let (answer, ttl) = match host.parse::<IpAddr>() {
             Ok(ip) => (usable(vec![ip], self.allow_private), None),
             Err(_) => {
                 let mut attempt = 0;
                 loop {
+                    let start = Instant::now();
                     self.wait_healthy().await;
-                    let (mut answer, mut ttl) = self.resolve_once(&host).await;
+                    waited += start.elapsed();
+                    let (mut answer, mut ttl) = self.resolve_once(&host, &mut waited).await;
                     if matches!(answer, Err(DnsFailure::Timeout | DnsFailure::Error(_))) {
                         self.retries.fetch_add(1, Ordering::Relaxed);
-                        (answer, ttl) = self.resolve_once(&host).await;
+                        (answer, ttl) = self.resolve_once(&host, &mut waited).await;
                     }
                     let failed = matches!(
                         answer,
@@ -452,7 +470,7 @@ impl DnsCache {
             }
         };
         self.insert(&host, answer.clone(), ttl);
-        answer
+        (answer, waited)
     }
 }
 

@@ -238,16 +238,25 @@ impl JsTier {
     pub async fn close(&self) {
         self.off.store(true, Ordering::Relaxed);
         for b in &self.browsers {
-            b.lock().await.take();
-        }
-        // Their files stay locked until the processes are gone.
-        for _ in 0..30 {
-            match std::fs::remove_dir_all(&self.cfg.profiles) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                _ => return,
+            if let Some(b) = b.lock().await.take() {
+                let _ = b.child.lock().unwrap().start_kill();
             }
+        }
+        // On Windows their files stay locked until the processes are gone;
+        // elsewhere helpers that outlive the browser by a moment may write
+        // the directory anew. So: deleted, and still gone a little later.
+        let mut gone = 0;
+        for _ in 0..50 {
+            let _ = std::fs::remove_dir_all(&self.cfg.profiles);
+            gone = if self.cfg.profiles.exists() {
+                0
+            } else {
+                gone + 1
+            };
+            if gone == 4 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 

@@ -43,6 +43,9 @@ options:
   --user-agent UA             (default web-kernel/<version> (+repo URL))
   --sign-key FILE.pem         Ed25519 key: sign requests (RFC 9421)
   --signature-agent URL       Web Bot Auth key directory
+  --active-hosts N            hosts taking turns at once     (default 200);
+                              more reach more sites, but reuse fewer connections
+  --idle-timeout SECS         keep an unused connection open (default 15)
   --summary FILE              write the run's figures to FILE as JSON
   --test-farm ADDR            crawl examples/trap_farm: every host name leads
                               to this loopback address, and nowhere else
@@ -125,6 +128,8 @@ fn parse(args: &[String]) -> Result<(DeepConfig, Option<PathBuf>), String> {
             "--max-js-per-domain" => cfg.max_js_per_domain = num(val()?)?,
             "--js-workers" => cfg.js_workers = num(val()?)?.clamp(1, 4) as usize,
             "--chrome" => cfg.chrome = Some(PathBuf::from(val()?)),
+            "--active-hosts" => cfg.frontier.active_hosts = num(val()?)?.clamp(1, 100_000) as usize,
+            "--idle-timeout" => cfg.idle_timeout = Duration::from_secs(num(val()?)?.into()),
             "--summary" => summary = Some(PathBuf::from(val()?)),
             "--test-farm" => {
                 let at: SocketAddr = val()?.parse().map_err(|e| format!("{arg}: {e}"))?;
@@ -294,6 +299,10 @@ fn summary_json(s: &DeepStats, wall: Duration) -> Value {
         "peak_private_mb": crate::sysmem::peak_private_bytes().map(|b| b >> 20),
         "peak_sockets": s.peak_sockets,
         "dns_ms": ms(l.dns),
+        "dns_wait_ms": ms(l.dns_wait),
+        "dns_hits": l.dns_hits,
+        "dns_misses": l.dns_misses,
+        "dns_expired": l.dns_expired,
         "tls_ms": ms(l.tls),
         "ttfb_ms": ms(l.ttfb),
         "total_ms": ms(l.total),

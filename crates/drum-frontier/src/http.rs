@@ -31,8 +31,10 @@ use crate::tls::tls_config;
 /// Time spent on one request, without waits for politeness.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Timing {
-    /// Name lookup; about zero when cached.
+    /// Asking a resolver; about zero when cached.
     pub dns: Duration,
+    /// Waiting for one of the lookup slots before that.
+    pub dns_wait: Duration,
     /// The answer came from the cache.
     pub dns_cached: bool,
     /// TLS handshake; `None` for plain HTTP and reused connections.
@@ -323,12 +325,14 @@ impl Response {
 }
 
 impl HttpClient {
-    /// `timeout` covers a whole request, from connect to the last byte.
+    /// `timeout` covers a whole request, from connect to the last byte;
+    /// a connection unused for `idle` is closed.
     pub fn new(
         dns: Arc<DnsCache>,
         sockets: Sockets,
         dial: Dial,
         timeout: Duration,
+        idle: Duration,
     ) -> io::Result<HttpClient> {
         let connector = Connector {
             dns,
@@ -337,12 +341,10 @@ impl HttpClient {
             dial,
             timeout: Duration::from_secs(5).min(timeout),
         };
-        // One request at a time per host, a second or more apart: keep the
-        // connection for the next one, but not for long. With a thousand
-        // hosts taking turns, most come back much later than that, and 10 s
-        // held ten idle sockets for every busy one.
+        // One request at a time per host: at most one idle connection each,
+        // kept long enough for the host's next turn.
         let pool = Pool::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(3))
+            .pool_idle_timeout(idle)
             .pool_max_idle_per_host(1)
             .pool_timer(TokioTimer::new())
             .build(connector);

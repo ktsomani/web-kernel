@@ -55,8 +55,10 @@ impl Latency {
 /// Histograms over every request, robots.txt and sitemaps included.
 #[derive(Debug, Clone, Default)]
 pub struct Latencies {
-    /// Lookups that left the cache.
+    /// Lookups that left the cache: the time a resolver took to answer...
     pub dns: Latency,
+    /// ...and the wait for a lookup slot before it was asked.
+    pub dns_wait: Latency,
     /// Full handshakes; reused connections have none.
     pub tls: Latency,
     pub ttfb: Latency,
@@ -69,6 +71,7 @@ impl Latencies {
     pub fn record(&mut self, t: &Timing) {
         if !t.dns_cached {
             self.dns.record(t.dns);
+            self.dns_wait.record(t.dns_wait);
         }
         if let Some(tls) = t.tls {
             self.tls.record(tls);
@@ -107,6 +110,12 @@ pub struct Snapshot {
     pub sockets: u64,
     pub rss_bytes: Option<u64>,
     pub dns: Percentiles,
+    pub dns_wait: Percentiles,
+    /// Lookups the cache answered, those it did not, and of the latter the
+    /// ones for a name whose record had expired.
+    pub dns_hits: u64,
+    pub dns_misses: u64,
+    pub dns_expired: u64,
     pub tls: Percentiles,
     pub ttfb: Percentiles,
     pub total: Percentiles,
@@ -177,7 +186,7 @@ impl fmt::Display for Snapshot {
         )?;
         write!(
             f,
-            "   p50/p95/p99 ms: dns {} | tls {} | ttfb {} | total {} | render {}",
+            "   p50/p95/p99 ms: dns miss {} | tls {} | ttfb {} | total {} | render {}",
             self.dns, self.tls, self.ttfb, self.total, self.render
         )
     }
@@ -236,6 +245,7 @@ mod tests {
         let ms = Duration::from_millis;
         let mut t = Timing {
             dns: ms(30),
+            dns_wait: ms(1),
             dns_cached: false,
             tls: Some(ms(40)),
             ttfb: ms(100),
@@ -261,7 +271,12 @@ mod tests {
         assert_eq!((s.js_rescue_rate(), s.hit_rate_304()), (50.0, 75.0));
         assert_eq!(Snapshot::default().js_rescue_rate(), 0.0);
         let text = s.to_string();
-        for part in ["rescued 2 (50%)", "304 6 (75%)", "front 0 back 0", "dns -"] {
+        for part in [
+            "rescued 2 (50%)",
+            "304 6 (75%)",
+            "front 0 back 0",
+            "dns miss -",
+        ] {
             assert!(text.contains(part), "{text}");
         }
     }

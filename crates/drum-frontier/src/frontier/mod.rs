@@ -87,6 +87,10 @@ const CACHED_RECORDS: usize = 50_000;
 
 #[derive(Debug, Clone)]
 pub struct FrontierConfig {
+    /// Hosts taking turns in memory. With 1,024 at laptop speeds a host came
+    /// round about every 30 s, after its connection had been closed; with
+    /// 200, four requests in five reuse one. Fewer hosts also means going
+    /// through sites one after another rather than all at once.
     pub active_hosts: usize,
     /// URLs a domain may have fetched per crawl before it earns more.
     pub domain_budget: u32,
@@ -98,7 +102,7 @@ pub struct FrontierConfig {
 impl Default for FrontierConfig {
     fn default() -> Self {
         FrontierConfig {
-            active_hosts: 1_024,
+            active_hosts: 200,
             domain_budget: 100,
             lease_time: Duration::from_secs(120),
             expected_urls: 10_000_000,

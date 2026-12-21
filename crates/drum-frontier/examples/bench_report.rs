@@ -212,9 +212,10 @@ impl Report {
     }
 }
 
-const LATENCIES: [(&str, &str); 5] = [
-    ("dns_ms", "DNS (uncached)"),
-    ("tls_ms", "TLS handshake"),
+const LATENCIES: [(&str, &str); 6] = [
+    ("dns_ms", "DNS query (cache misses only)"),
+    ("dns_wait_ms", "wait for a DNS slot (misses only)"),
+    ("tls_ms", "TLS handshake (new connections only)"),
     ("ttfb_ms", "first byte"),
     ("total_ms", "whole request"),
     ("render_ms", "Chromium render"),
@@ -652,6 +653,21 @@ fn live(dir: &Path, o: &Options) -> Res<Report> {
         ],
     );
     r.latency(&s, &LATENCIES);
+    let timed = num(&s["total_ms"], "count");
+    let missed = num(&s["dns_ms"], "count");
+    let shook = num(&s["tls_ms"], "count");
+    let _ = write!(
+        r.text,
+        "- **DNS:** {:.1}% of {} requests (robots.txt and sitemaps included) found their address in the cache, in well under a \
+         millisecond; these are not in the DNS rows. Of {} lookups, {} were for names whose record had expired \
+         (records are kept for their TTL, 1 to 60 minutes).\n\
+         - **Connections:** {:.1}% of requests needed no TLS handshake, nearly all because they reused a connection.\n\n",
+        100.0 - percent(missed, timed),
+        group(timed),
+        group(num(&s, "dns_misses")),
+        group(num(&s, "dns_expired")),
+        100.0 - percent(shook, timed),
+    );
     Ok(r)
 }
 

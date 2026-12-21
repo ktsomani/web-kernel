@@ -135,7 +135,7 @@ try {
     Get-Content "$Out\farm.txt"
 
     $common = @('--test-farm', "127.0.0.1:$Port", '--test-farm-delay-ms', $DelayMs, '--concurrency', $Concurrency,
-        '--default-domain-budget', $Budget)
+        '--default-domain-budget', $Budget, '--active-hosts', 1024, '--idle-timeout', 3)
     $fresh = $common + @('--seeds', "$Out\seeds.txt")
     function Save-FarmLog([string] $Name) {
         Invoke-WebRequest "$base/stats" -UseBasicParsing -OutFile "$Out\$Name-farm.json"
