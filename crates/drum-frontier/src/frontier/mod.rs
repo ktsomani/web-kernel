@@ -53,10 +53,10 @@ use crate::shingle::{jaccard, Sketch};
 use crate::url_norm::{normalize, NormalizedUrl};
 use bloom::Bloom;
 use pathq::{Item, PathQueue};
-pub use store::Meta;
 use store::{
     counter_value, io_err, DomainRec, FrontKey, HostRec, Lease, Reader, Record, Seen, Store,
 };
+pub use store::{Meta, SavedRobots};
 
 pub const TIERS: usize = 4;
 /// URLs taken from each tier per round of refilling a host's queue, and the
@@ -1003,6 +1003,34 @@ impl Frontier {
         if let Some(s) = self.same_slot(slot) {
             s.rules = Some((Arc::new(rules), now + ttl));
         }
+    }
+
+    /// Keep the host's robots.txt for later turns and runs. Part of the
+    /// current step.
+    pub fn save_robots(&mut self, slot: SlotId, robots: &SavedRobots) {
+        if let Some(host) = self.same_slot(slot).map(|s| s.host) {
+            self.batch
+                .insert(&self.store.robots, host.to_be_bytes(), robots.to_vec());
+        }
+    }
+
+    /// The host's saved robots.txt and how much longer it is good for, if
+    /// it was fetched less than `ttl` ago.
+    pub fn saved_robots(
+        &mut self,
+        slot: SlotId,
+        ttl: Duration,
+    ) -> io::Result<Option<(SavedRobots, Duration)>> {
+        let Some(host) = self.same_slot(slot).map(|s| s.host) else {
+            return Ok(None);
+        };
+        let saved: Option<SavedRobots> = self.store.get(&self.store.robots, host)?;
+        Ok(saved.and_then(|r| {
+            // A time in the future means the clock was set back: too old.
+            let age = Duration::from_millis(unix_ms().checked_sub(r.fetched_at)?);
+            let left = ttl.checked_sub(age).filter(|d| !d.is_zero())?;
+            Some((r, left))
+        }))
     }
 
     /// The delay the host's robots.txt asks for, in seconds.

@@ -55,8 +55,8 @@ use crate::crawl::signing::HttpSigner;
 use crate::crawl::stream::{Page, PageStream};
 use crate::frontier::sitemap::{robots_sitemaps, Sitemap, SitemapReader};
 use crate::frontier::{
-    rules, unix_ms, Entry, Frontier, FrontierConfig, FrontierStats, Meta, Offer, SlotId, Source,
-    Turn,
+    rules, unix_ms, Entry, Frontier, FrontierConfig, FrontierStats, Meta, Offer, SavedRobots,
+    SlotId, Source, Turn,
 };
 use crate::http::{HttpClient, Sockets, Timing};
 use crate::js_tier::{JsConfig, JsTier, PAGE_DEADLINE};
@@ -93,6 +93,9 @@ pub struct DeepConfig {
     pub host_delay: Duration,
     /// Hosts asking for a longer `Crawl-delay` are skipped.
     pub max_crawl_delay: Duration,
+    /// How long a fetched robots.txt is used, across runs. RFC 9309 advises
+    /// no more than 24 hours.
+    pub robots_ttl: Duration,
     pub request_timeout: Duration,
     pub max_body_bytes: usize,
     /// How long to wait for running requests after a stop signal.
@@ -134,6 +137,7 @@ impl DeepConfig {
             ip: IpLimits::default(),
             host_delay: Duration::from_secs(1),
             max_crawl_delay: Duration::from_secs(60),
+            robots_ttl: Duration::from_secs(24 * 3600),
             request_timeout: Duration::from_secs(15),
             max_body_bytes: 1 << 20,
             drain: Duration::from_secs(10),
@@ -155,6 +159,8 @@ pub struct DeepStats {
     pub generation: u64,
     pub page_requests: u64,
     pub robots_requests: u64,
+    /// Hosts whose saved robots.txt was still good.
+    pub robots_reused: u64,
     pub sitemap_requests: u64,
     pub ok_html: u64,
     pub unchanged_304: u64,
@@ -193,7 +199,6 @@ const MAX_HOST_FAILURES: u32 = 5;
 const MAX_ROBOTS_FAILURES: u32 = 3;
 /// Bot walls after which a host is left alone.
 const MAX_WALLS: u32 = 3;
-const ROBOTS_TTL: Duration = Duration::from_secs(24 * 3600);
 const MAX_RETRY_AFTER: u64 = 600;
 const OFFLINE_PAUSE: Duration = Duration::from_secs(5);
 const MAX_OFFLINE_PAUSE: Duration = Duration::from_secs(60);
@@ -773,7 +778,7 @@ impl Crawler {
                 }
                 match self.frontier.next(Instant::now())? {
                     Turn::Fetch(entry) => self.start(entry)?,
-                    Turn::Robots { slot, origin } => self.start_robots(slot, origin),
+                    Turn::Robots { slot, origin } => self.start_robots(slot, origin)?,
                     Turn::Wait(at) => {
                         wake = at.map_or(wake, |at| at.min(wake));
                         break;
@@ -969,7 +974,16 @@ impl Crawler {
         Ok(())
     }
 
-    fn start_robots(&mut self, slot: SlotId, origin: String) {
+    /// Use the host's saved robots.txt, or fetch it.
+    fn start_robots(&mut self, slot: SlotId, origin: String) -> io::Result<()> {
+        if let Some((saved, left)) = self.frontier.saved_robots(slot, self.cfg.robots_ttl)? {
+            self.stats.robots_reused += 1;
+            self.apply_robots(slot, &origin, saved, left)?;
+            // No request was made, so the host is still due.
+            self.frontier
+                .release(slot, Instant::now(), Duration::ZERO)?;
+            return self.frontier.commit();
+        }
         self.stats.robots_requests += 1;
         let (net, limit, from) = (Arc::clone(&self.net), self.task_limit(), origin.clone());
         let abort = self.jobs.spawn(async move {
@@ -988,6 +1002,7 @@ impl Crawler {
             abort: abort.clone(),
         };
         self.running.insert(abort.id(), running);
+        Ok(())
     }
 
     /// Should this page be rendered? If so, it is charged to its domain.
@@ -1150,7 +1165,7 @@ impl Crawler {
     }
 
     fn robots(&mut self, slot: SlotId, origin: &str, answer: RobotsAnswer) -> io::Result<Duration> {
-        let body = match answer {
+        let (body, signals) = match answer {
             RobotsAnswer::Unreachable => {
                 let n = self.robots_failures.entry(origin.to_owned()).or_default();
                 *n += 1;
@@ -1161,19 +1176,35 @@ impl Crawler {
                 }
                 return Ok(self.cfg.host_delay * 10 * *n);
             }
-            RobotsAnswer::Missing => String::new(),
-            RobotsAnswer::Body(body, signals) => {
-                let host = origin.split_once("://").map_or(origin, |(_, h)| h);
-                if signals.is_empty() {
-                    self.ai.remove(host);
-                } else {
-                    self.ai.insert(host.to_owned(), signals);
-                }
-                body
-            }
+            RobotsAnswer::Missing => (String::new(), Vec::new()),
+            RobotsAnswer::Body(body, signals) => (body, signals),
         };
         self.robots_failures.remove(origin);
-        let rules = RobotsRules::parse(&body, &self.token);
+        let robots = SavedRobots {
+            fetched_at: unix_ms(),
+            body,
+            signals,
+        };
+        self.frontier.save_robots(slot, &robots);
+        self.apply_robots(slot, origin, robots, self.cfg.robots_ttl)
+    }
+
+    /// Follow this robots.txt for `ttl`. Returns the pause the host gets
+    /// after a request.
+    fn apply_robots(
+        &mut self,
+        slot: SlotId,
+        origin: &str,
+        robots: SavedRobots,
+        ttl: Duration,
+    ) -> io::Result<Duration> {
+        let host = origin.split_once("://").map_or(origin, |(_, h)| h);
+        if robots.signals.is_empty() {
+            self.ai.remove(host);
+        } else {
+            self.ai.insert(host.to_owned(), robots.signals);
+        }
+        let rules = RobotsRules::parse(&robots.body, &self.token);
         let too_slow = rules
             .crawl_delay
             .is_some_and(|d| d > self.cfg.max_crawl_delay.as_secs_f64());
@@ -1181,9 +1212,8 @@ impl Crawler {
             self.drop_host(slot)?;
             return Ok(self.cfg.host_delay);
         }
-        self.frontier
-            .set_rules(slot, rules, Instant::now(), ROBOTS_TTL);
-        for line in robots_sitemaps(&body) {
+        self.frontier.set_rules(slot, rules, Instant::now(), ttl);
+        for line in robots_sitemaps(&robots.body) {
             let Ok(u) = resolve(origin, &line) else {
                 continue;
             };

@@ -1137,3 +1137,64 @@ async fn telemetry_adds_up() {
     );
     assert!(s.ttfb.p99 >= 59.0 && s.ttfb.p99 < 1_000.0, "{s}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn robots_txt_is_kept_between_runs() {
+    let shut = Arc::new(AtomicUsize::new(0));
+    let v = Arc::clone(&shut);
+    let site = Server::start("127.0.0.1", move |path, _| match path {
+        "/robots.txt" if v.load(Ordering::SeqCst) == 1 => {
+            plain(200, "User-agent: *\nDisallow: /\n")
+        }
+        "/robots.txt" => plain(
+            200,
+            "User-agent: *\nDisallow: /no\nContent-Signal: ai-train=no\n\n\
+             User-agent: otherbot\nDisallow: /\n",
+        ),
+        "/" => html(page("home", &["/1", "/no", "/2", "/3", "/4", "/5", "/6"])),
+        _ => html(page(path, &[])),
+    })
+    .await;
+    let dir = Dir::new();
+    let mut cfg = dir.config(&[format!("{}/", site.base)]);
+    cfg.max_pages = Some(2);
+    let s = run(cfg.clone()).await;
+    assert_eq!((s.robots_requests, s.robots_reused), (1, 0));
+
+    // The next run asks no more, and still obeys: rules, labels, spacing.
+    let s = run(cfg.clone()).await;
+    assert_eq!((s.robots_requests, s.robots_reused, s.ok_html), (0, 1, 2));
+    assert_eq!((site.count("/robots.txt"), site.count("/no")), (1, 0));
+    let labelled = |l: &Value| l["ai_signals"] == json!(["robots:content-signal:ai-train=no"]);
+    assert!(dir.lines().iter().all(labelled), "{:?}", dir.lines());
+
+    // Rules that shut out a new user agent apply without asking again.
+    let mut other = cfg.clone();
+    other.user_agent = "otherbot/1.0".into();
+    let copy = Dir::new();
+    copy_dir(&dir.0, &copy.0);
+    other.state_dir = copy.0.clone();
+    let s = run(other).await;
+    assert_eq!((s.page_requests, s.robots_requests), (0, 0));
+
+    // Once too old, it is fetched again, and the change is obeyed.
+    shut.store(1, Ordering::SeqCst);
+    cfg.robots_ttl = Duration::from_millis(1_500);
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    let s = run(cfg).await;
+    assert_eq!((s.page_requests, s.robots_reused), (0, 0));
+    assert_eq!(s.robots_requests, 1);
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let to = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to);
+        } else {
+            std::fs::copy(e.path(), to).unwrap();
+        }
+    }
+}

@@ -7,6 +7,7 @@
 //! | `leases`  | URL id | a URL being fetched, and since when |
 //! | `seen`    | URL id | pending (and where), leased or done |
 //! | `hosts`   | host id | name, domain, when it may next be asked |
+//! | `robots`  | host id | its robots.txt, and when it was fetched |
 //! | `domains` | domain id | budget, referrers, recent page sketches |
 //! | `meta`    | URL id | URL, validators and content hash of the last fetch |
 //! | `outbox`  | sequence | output records not yet safely in a file |
@@ -36,6 +37,7 @@ pub(super) struct Store {
     pub leases: Keyspace,
     pub seen: Keyspace,
     pub hosts: Keyspace,
+    pub robots: Keyspace,
     pub domains: Keyspace,
     pub meta: Keyspace,
     pub outbox: Keyspace,
@@ -62,6 +64,7 @@ impl Store {
             leases: keyspace("leases")?,
             seen: keyspace("seen")?,
             hosts: keyspace("hosts")?,
+            robots: keyspace("robots")?,
             domains: keyspace("domains")?,
             meta: keyspace("meta")?,
             outbox: keyspace("outbox")?,
@@ -400,6 +403,34 @@ pub struct Meta {
     pub depth: u32,
 }
 
+/// A host's robots.txt as fetched, so that a change of our user agent or
+/// parser applies to saved ones too.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SavedRobots {
+    /// Unix milliseconds.
+    pub fetched_at: u64,
+    /// Empty if the host has none.
+    pub body: String,
+    /// What it says about AI.
+    pub signals: Vec<String>,
+}
+
+impl Record for SavedRobots {
+    fn encode(&self, w: &mut Writer) {
+        w.uint(self.fetched_at);
+        w.bytes(self.body.as_bytes());
+        w.uint(self.signals.len() as u64);
+        self.signals.iter().for_each(|s| w.bytes(s.as_bytes()));
+    }
+    fn decode(r: &mut Reader) -> SavedRobots {
+        SavedRobots {
+            fetched_at: r.uint(),
+            body: r.string(),
+            signals: (0..r.uint().min(64)).map(|_| r.string()).collect(),
+        }
+    }
+}
+
 impl Record for Meta {
     fn encode(&self, w: &mut Writer) {
         w.bytes(self.url.as_bytes());
@@ -432,6 +463,12 @@ mod tests {
 
     #[test]
     fn records_round_trip() {
+        round(SavedRobots {
+            fetched_at: 1_797_900_000_000,
+            body: "User-agent: *\nDisallow: /x\n".into(),
+            signals: vec!["robots:blocks:GPTBot".into(), "robots:license".into()],
+        });
+        round(SavedRobots::default());
         let key = FrontKey {
             tier: 3,
             host: u64::MAX - 1,

@@ -184,11 +184,12 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let f = s.frontier;
     println!(
-        "crawl {}: {} page requests in {:.1} s (+{} robots.txt, {} sitemaps)",
+        "crawl {}: {} page requests in {:.1} s (+{} robots.txt, {} reused, {} sitemaps)",
         s.generation,
         s.page_requests,
         started.elapsed().as_secs_f64(),
         s.robots_requests,
+        s.robots_reused,
         s.sitemap_requests
     );
     println!(

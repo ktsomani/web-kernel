@@ -25,6 +25,5 @@ The system today is one process with one coordinator task that owns all state (D
 **The deep crawler at this size.** One process owns the fjall store, and one task owns the frontier; fetches run as tasks around it. That task's work per page is a few small writes in one atomic batch, so the network and politeness limits are reached first. The next steps would be:
 
 - Move rendering out of the crawl's process and machine. Four tabs at several seconds a page is well under one page per second; a fleet would queue NEEDS_JS pages for separate renderers.
-- Persist robots.txt rules per host, so resumed runs do not fetch them again.
 - Shard the frontier by host hash across processes, each with its own store, which keeps per-host politeness local to one owner.
 - Let the Bloom filter grow during a run. It is sized at start for max(10M, twice the seen-set), so a single run far past that has more false positives. They cost a read of the seen-set on disk, never a skipped URL, but the reads add up.

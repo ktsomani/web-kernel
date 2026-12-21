@@ -214,7 +214,9 @@ Rendering was rare: 13 attempts among 582 HTML pages. 12 rendered, 6 of them wit
 
 Tests (`deep/tests.rs`, `frontier/tests.rs`) run against local servers: multi-hop discovery and depth limit, strict per-host spacing, the budget cap on an endless site, trap rejection, gzip sitemap indexes with CDATA, `304` recrawl, Retry-After, canonical duplicates, bot walls, unreachable robots.txt, the network outage, Ctrl+C draining, `--max-pages` as a pause, lease recovery after a stop, and 25 simulated crashes plus 5 real process kills with nothing lost or repeated.
 
-Limits: robots.txt rules are cached in memory, so a resumed run fetches them again (fine under RFC 9309, but wasteful: in the 300-page resume it made 1,020 robots.txt requests). Memory was about 300 MB in the first run and about 490 MB in the resumed ones, not counting Chromium; I have not looked into the difference. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
+robots.txt files are kept in the frontier for up to 24 hours, as fetched, so a resumed run neither asks for them again nor misses a change of user agent. From two copies of one saved crawl (one run each, 30 s and then Ctrl+C), a resume without this made 291 page requests and 1,023 for robots.txt; with it, 711 and 79.
+
+Limits: Memory was about 300 MB in the first run and about 490 MB in the resumed ones, not counting Chromium; I have not looked into the difference. One coordinator task owns the frontier; it spent 52 ms per minute in a 128-request run, so it is far from the bottleneck at these rates.
 
 ## Live Inspector API
 
@@ -299,7 +301,7 @@ An end-to-end test runs the census against nine local fixture sites. It checks r
 ## Reproduce
 
 ```sh
-# Rust: 312 tests with all features (4 need Chrome or Chromium and skip without it); 82 in the default build
+# Rust: 313 tests with all features (4 need Chrome or Chromium and skip without it); 82 in the default build
 cargo test --all-features
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
