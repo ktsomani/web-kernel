@@ -87,6 +87,8 @@ struct DnsInner {
 
 /// Bounded positive + negative DNS cache over an [`Upstream`].
 pub struct DnsCache {
+    /// See [`made_up`](Self::made_up).
+    made_up: bool,
     inner: Mutex<DnsInner>,
     cap: usize,
     /// Per attempt, counted from when a resolver slot is free.
@@ -166,6 +168,7 @@ impl DnsCache {
     /// [`TRANSIENT_TTL`].
     pub fn new(cap: usize, timeout: Duration) -> DnsCache {
         DnsCache {
+            made_up: false,
             inner: Mutex::new(DnsInner {
                 map: HashMap::new(),
                 order: VecDeque::new(),
@@ -199,6 +202,13 @@ impl DnsCache {
     /// Ask `upstream` instead of the system resolver.
     pub fn with_upstream(mut self, upstream: Upstream) -> DnsCache {
         self.upstream = upstream;
+        self
+    }
+
+    /// Test farm: answer every name with a loopback address of its own and
+    /// ask nobody. Per-address limits then still tell the sites apart.
+    pub fn made_up(mut self) -> DnsCache {
+        self.made_up = true;
         self
     }
 
@@ -339,7 +349,7 @@ impl DnsCache {
     /// Whether [`lookup`](Self::lookup) would answer without asking anyone.
     pub fn is_cached(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        host.parse::<IpAddr>().is_ok() || self.cached(&host).is_some()
+        self.made_up || host.parse::<IpAddr>().is_ok() || self.cached(&host).is_some()
     }
 
     fn cached(&self, host: &str) -> Option<Answer> {
@@ -391,6 +401,10 @@ impl DnsCache {
     /// Resolve `host`: usable addresses, IPv4 first, or why there are none.
     pub async fn lookup(&self, host: &str) -> Answer {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if self.made_up {
+            let [a, b, c, ..] = xxh3_64(host.as_bytes()).to_le_bytes();
+            return Ok(Arc::from([IpAddr::from([127, a, b, c | 1])]));
+        }
         if let Some(a) = self.cached(&host) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return a;

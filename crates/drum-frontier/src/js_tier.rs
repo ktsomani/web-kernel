@@ -46,13 +46,15 @@ use url::Url;
 use crate::crawl::classify::TINY_TEXT_CHARS;
 use crate::crawl::robots::RobotsRules;
 use crate::crawl::signing::HttpSigner;
-use crate::http::{connect_any, Sockets};
+use crate::http::{Dial, Sockets};
 use crate::politeness::DnsCache;
 
 /// Tabs open at once, over all browsers.
 pub const MAX_TABS: usize = 4;
 /// From navigation to extracted HTML.
 pub const PAGE_DEADLINE: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Launches that may fail in a row before the tier is turned off.
 const MAX_LAUNCH_FAILURES: u32 = 3;
@@ -105,6 +107,7 @@ pub struct JsConfig {
     pub max_html_bytes: usize,
     pub user_agent: String,
     pub signer: Option<HttpSigner>,
+    pub dial: Dial,
 }
 
 /// Is there a browser on this machine? `CHROME_PATH` wins; then Playwright's
@@ -211,7 +214,7 @@ impl JsTier {
             .await
             .map_err(|e| e.to_string())?;
         let proxy = listener.local_addr().map_err(|e| e.to_string())?;
-        let proxy_task = tokio::spawn(run_proxy(listener, dns, sockets)).abort_handle();
+        let proxy_task = tokio::spawn(run_proxy(listener, dns, sockets, cfg.dial)).abort_handle();
         // Profiles of a run that was killed.
         let _ = std::fs::remove_dir_all(&cfg.profiles);
         let workers = cfg.workers.clamp(1, MAX_TABS);
@@ -392,9 +395,11 @@ impl Browser {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        // Out of reach of the Ctrl+C that asks the crawl to finish.
+        // A console of its own, out of reach of the Ctrl+C that asks the
+        // crawl to finish. (A lower priority class was tried, and starved
+        // pages past their deadline on a busy machine.)
         #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: a console of its own
+        cmd.creation_flags(CREATE_NO_WINDOW);
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
@@ -919,7 +924,7 @@ const MAX_HEAD: usize = 64 * 1024;
 
 /// Chromium's only way out: `CONNECT` and plain `http://` requests, to
 /// addresses the SSRF guard allows.
-async fn run_proxy(listener: TcpListener, dns: Arc<DnsCache>, sockets: Sockets) {
+async fn run_proxy(listener: TcpListener, dns: Arc<DnsCache>, sockets: Sockets, dial: Dial) {
     loop {
         let Ok((conn, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -928,12 +933,17 @@ async fn run_proxy(listener: TcpListener, dns: Arc<DnsCache>, sockets: Sockets) 
         let (dns, sockets) = (Arc::clone(&dns), sockets.clone());
         tokio::spawn(async move {
             // Errors are the page's problem: Chromium sees a failed request.
-            let _ = serve(conn, &dns, &sockets).await;
+            let _ = serve(conn, &dns, &sockets, dial).await;
         });
     }
 }
 
-async fn serve(mut conn: TcpStream, dns: &DnsCache, sockets: &Sockets) -> io::Result<()> {
+async fn serve(
+    mut conn: TcpStream,
+    dns: &DnsCache,
+    sockets: &Sockets,
+    dial: Dial,
+) -> io::Result<()> {
     let mut buf = Vec::new();
     let end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -963,7 +973,7 @@ async fn serve(mut conn: TcpStream, dns: &DnsCache, sockets: &Sockets) -> io::Re
     let Ok(ips) = dns.lookup(host).await else {
         return Ok(());
     };
-    let Ok(mut server) = connect_any(&ips, port, Duration::from_secs(5)).await else {
+    let Ok(mut server) = dial.connect(&ips, port, Duration::from_secs(5)).await else {
         return Ok(());
     };
     let _open = sockets.guard();

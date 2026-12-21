@@ -560,6 +560,20 @@ impl Frontier {
             self.hosts.dirty.insert(host_id);
         }
 
+        // Turned away here if its host's rules are at hand, rather than when
+        // its turn comes: until then it would hold a place in the budget
+        // that a page we may read could need.
+        let rules = self
+            .by_host
+            .get(&host_id)
+            .and_then(|&i| self.slots[i].as_ref()?.rules.as_ref())
+            .map(|(r, _)| Arc::clone(r));
+        if !sitemap && rules.is_some_and(|r| !r.allowed(&parsed)) {
+            self.set_done(id);
+            self.stats.robots_disallowed += 1;
+            return Ok(Offer::Rejected("robots"));
+        }
+
         let default = self.cfg.domain_budget;
         let d = self.domain(domain_id)?;
         if sitemap {

@@ -645,3 +645,42 @@ fn random_crashes_lose_and_repeat_nothing() {
         .collect();
     assert!(missing.is_empty(), "lost: {missing:?}");
 }
+
+#[test]
+fn disallowed_urls_do_not_use_up_the_budget() {
+    let dir = Dir::new();
+    let mut f = dir.open(FrontierConfig {
+        domain_budget: 5,
+        ..cfg()
+    });
+    seed(&mut f, "https://a.test/");
+    f.commit().unwrap();
+    let now = Instant::now();
+    let Turn::Robots { slot, .. } = f.next(now).unwrap() else {
+        panic!("robots.txt first");
+    };
+    let rules = RobotsRules::parse("User-agent: *\nDisallow: /private/", "web-kernel");
+    f.set_rules(slot, rules, now, Duration::from_secs(60));
+    f.release(slot, now, Duration::ZERO).unwrap();
+    for i in 0..20 {
+        link(
+            &mut f,
+            "a.test",
+            &format!("https://a.test/private/{i}"),
+            1,
+            0.1,
+        );
+    }
+    for i in 0..4 {
+        link(
+            &mut f,
+            "a.test",
+            &format!("https://a.test/open/{i}"),
+            1,
+            0.1,
+        );
+    }
+    f.commit().unwrap();
+    assert_eq!(f.budget_of("a.test").unwrap(), (5, 5));
+    assert_eq!((f.stats.robots_disallowed, f.stats.over_budget), (20, 0));
+}

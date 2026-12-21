@@ -28,6 +28,14 @@ deep = ["census", "tokio/signal", "tokio/process", "dep:fjall", "dep:flate2", "d
 # and rate limits. Includes `crawl`.
 serve = ["crawl", "tokio/process", "tokio/fs", "dep:axum", "dep:tokio-stream", "dep:serde_json", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-rustls", "dep:rustls-platform-verifier"]
 
+[[example]]
+name = "trap_farm"
+required-features = ["deep"]
+
+[[example]]
+name = "bench_report"
+required-features = ["deep"]
+
 [dependencies]
 url.workspace = true
 psl.workspace = true

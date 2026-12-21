@@ -58,7 +58,7 @@ use crate::frontier::{
     rules, unix_ms, Entry, Frontier, FrontierConfig, FrontierStats, Meta, Offer, SavedRobots,
     SlotId, Source, Turn,
 };
-use crate::http::{HttpClient, Sockets, Timing};
+use crate::http::{Dial, HttpClient, Sockets, Timing};
 use crate::js_tier::{JsConfig, JsTier, PAGE_DEADLINE};
 use crate::politeness::upstream::DnsMode;
 use crate::politeness::{DnsCache, IpLimiter, IpLimits, IpPermit};
@@ -113,6 +113,8 @@ pub struct DeepConfig {
     pub chrome: Option<PathBuf>,
     /// Memory in use, for telemetry.
     pub rss_now: fn() -> Option<u64>,
+    /// Crawl a local test farm: every host name leads to this address.
+    pub farm: Option<SocketAddr>,
     /// Accept loopback addresses. For tests; not on the command line.
     pub allow_private_addresses: bool,
 }
@@ -148,6 +150,7 @@ impl DeepConfig {
             js_workers: 2,
             chrome: None,
             rss_now: || None,
+            farm: None,
             allow_private_addresses: false,
         }
     }
@@ -184,6 +187,7 @@ pub struct DeepStats {
     pub interrupted: u64,
     /// Pauses because our own network was down.
     pub network_pauses: u64,
+    pub peak_sockets: u64,
     pub frontier: FrontierStats,
     /// Telemetry at the end of the run.
     pub last: Snapshot,
@@ -213,6 +217,7 @@ const KNOWN_GOOD: usize = 8;
 struct Net {
     http: HttpClient,
     dns: Arc<DnsCache>,
+    dial: Dial,
     ips: IpLimiter,
     user_agent: String,
     signer: Option<HttpSigner>,
@@ -268,7 +273,7 @@ impl Response {
         cap: usize,
         keep_raw: bool,
         mut sink: impl FnMut(&[u8]) -> bool,
-    ) -> Raw {
+    ) -> Result<Raw, &'static str> {
         let gzip = self
             .header("content-encoding")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
@@ -283,7 +288,7 @@ impl Response {
             room -= n;
             (n == 0 || sink(&data[..n])) && room > 0
         };
-        'body: while let Some(chunk) = self.inner.chunk().await {
+        'body: while let Some(chunk) = self.inner.chunk().await? {
             if keep_raw {
                 let n = chunk.len().min(warc::MAX_BODY - raw.bytes.len());
                 raw.bytes.extend_from_slice(&chunk[..n]);
@@ -305,7 +310,7 @@ impl Response {
             let _ = gz.try_finish();
             give(&std::mem::take(gz.get_mut()));
         }
-        raw
+        Ok(raw)
     }
 }
 
@@ -395,7 +400,7 @@ impl Net {
         if let Some(port) = url.port_or_known_default() {
             let mut a = self.answered.lock().unwrap();
             a.0 = Some(Instant::now());
-            let addr = SocketAddr::new(ip, port);
+            let addr = self.dial.address(ip, port);
             if !a.1.contains(&addr) {
                 a.1.push_back(addr);
                 if a.1.len() > KNOWN_GOOD {
@@ -483,11 +488,11 @@ impl Net {
                     stream.push(chunk);
                     true
                 })
-                .await;
+                .await?;
             Some(Box::new(stream.finish()))
         } else {
             if self.warc && html {
-                raw = resp.read(warc::MAX_BODY, true, |_| true).await;
+                raw = resp.read(warc::MAX_BODY, true, |_| true).await?;
             }
             None
         };
@@ -534,11 +539,14 @@ impl Net {
             match resp.inner.status {
                 200..=299 => {
                     let mut body = Vec::new();
-                    resp.read(MAX_ROBOTS_BYTES, false, |c| {
+                    let read = resp.read(MAX_ROBOTS_BYTES, false, |c| {
                         body.extend_from_slice(c);
                         true
-                    })
-                    .await;
+                    });
+                    // Half a file may lack the rules that matter.
+                    if read.await.is_err() {
+                        return RobotsAnswer::Unreachable;
+                    }
                     let body = String::from_utf8_lossy(&body).into_owned();
                     let signals = ai::in_robots(&body, &url);
                     return RobotsAnswer::Body(body, signals);
@@ -566,10 +574,11 @@ impl Net {
         }
         let mut reader = SitemapReader::default();
         // The reader caps decompressed bytes; this caps compressed ones.
-        resp.read(crate::frontier::sitemap::MAX_BYTES, false, |c| {
-            reader.push(c)
-        })
-        .await;
+        let _ = resp
+            .read(crate::frontier::sitemap::MAX_BYTES, false, |c| {
+                reader.push(c)
+            })
+            .await;
         Ok(reader.finish())
     }
 }
@@ -647,8 +656,22 @@ pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Resul
         }
     }
 
-    let (dns, _) = open_dns(cfg.dns_mode, 50_000, Duration::from_secs(5)).await?;
-    let dns = Arc::new(dns.allow_private(cfg.allow_private_addresses));
+    let dns_timeout = Duration::from_secs(5);
+    let dns = Arc::new(match cfg.farm {
+        // This lifts the address check and the per-host delay's floor, so
+        // it must not be able to reach anyone else.
+        Some(at) if !at.ip().is_loopback() => {
+            return Err(io::Error::other(
+                "a test farm must be on a loopback address",
+            ));
+        }
+        Some(_) => DnsCache::new(1, dns_timeout).made_up(),
+        None => {
+            let (dns, _) = open_dns(cfg.dns_mode, 50_000, dns_timeout).await?;
+            dns.allow_private(cfg.allow_private_addresses)
+        }
+    });
+    let dial = Dial { farm: cfg.farm };
     let sockets = Sockets::default();
     let js = if cfg.js_fallback {
         start_js(&cfg, &dns, &sockets).await
@@ -665,8 +688,9 @@ pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Resul
             .unwrap_or("")
             .to_ascii_lowercase(),
         net: Arc::new(Net {
-            http: HttpClient::new(Arc::clone(&dns), sockets.clone(), cfg.request_timeout)?,
+            http: HttpClient::new(Arc::clone(&dns), sockets.clone(), dial, cfg.request_timeout)?,
             dns,
+            dial,
             ips: IpLimiter::new(cfg.ip),
             user_agent: cfg.user_agent.clone(),
             signer: cfg.signer.clone(),
@@ -712,6 +736,7 @@ pub async fn crawl(cfg: DeepConfig, stop: impl Future<Output = ()>) -> io::Resul
     }
     result?;
     c.stats.last = c.snapshot();
+    c.stats.peak_sockets = c.sockets.peak() as u64;
     c.stats.generation = c.frontier.generation();
     c.stats.frontier = c.frontier.stats;
     Ok(c.stats)
@@ -727,6 +752,7 @@ async fn start_js(cfg: &DeepConfig, dns: &Arc<DnsCache>, sockets: &Sockets) -> O
         max_html_bytes: cfg.max_body_bytes,
         user_agent: cfg.user_agent.clone(),
         signer: cfg.signer.clone(),
+        dial: Dial { farm: cfg.farm },
     };
     match JsTier::start(js, Arc::clone(dns), sockets.clone()).await {
         Ok(js) => {

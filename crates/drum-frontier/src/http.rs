@@ -43,18 +43,24 @@ pub struct Timing {
     pub total: Duration,
 }
 
-/// Open sockets, shared by everything that opens one.
+/// Open sockets, and the most there were at once; shared by everything
+/// that opens one.
 #[derive(Debug, Clone, Default)]
-pub struct Sockets(Arc<AtomicUsize>);
+pub struct Sockets(Arc<(AtomicUsize, AtomicUsize)>);
 
 impl Sockets {
     pub fn open(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
+        self.0 .0.load(Ordering::Relaxed)
+    }
+
+    pub fn peak(&self) -> usize {
+        self.0 .1.load(Ordering::Relaxed)
     }
 
     /// Count one socket until the guard is dropped.
     pub fn guard(&self) -> SocketGuard {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        let n = self.0 .0.fetch_add(1, Ordering::Relaxed) + 1;
+        self.0 .1.fetch_max(n, Ordering::Relaxed);
         SocketGuard(self.clone())
     }
 }
@@ -64,7 +70,7 @@ pub struct SocketGuard(Sockets);
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        self.0 .0.fetch_sub(1, Ordering::Relaxed);
+        self.0 .0 .0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -180,6 +186,7 @@ struct Connector {
     dns: Arc<DnsCache>,
     tls: Arc<ClientConfig>,
     sockets: Sockets,
+    dial: Dial,
     timeout: Duration,
 }
 
@@ -196,7 +203,9 @@ impl Connector {
             .await
             .map_err(|e| err(e.label(), e.to_string()))?;
         let start = Instant::now();
-        let tcp = connect_any(&ips, port, self.timeout)
+        let tcp = self
+            .dial
+            .connect(&ips, port, self.timeout)
             .await
             .map_err(|e| err(io_kind(&e), e.to_string()))?;
         let _ = tcp.set_nodelay(true);
@@ -229,21 +238,36 @@ impl Connector {
     }
 }
 
-/// Connect to the first of (at most two) addresses that answers.
-pub(crate) async fn connect_any(
-    ips: &[IpAddr],
-    port: u16,
-    timeout: Duration,
-) -> io::Result<TcpStream> {
-    let mut last = io::Error::from(io::ErrorKind::HostUnreachable);
-    for ip in ips.iter().take(2) {
-        match tokio::time::timeout(timeout, TcpStream::connect(SocketAddr::new(*ip, port))).await {
-            Ok(Ok(s)) => return Ok(s),
-            Ok(Err(e)) => last = e,
-            Err(_) => last = io::ErrorKind::TimedOut.into(),
-        }
+/// Where connections really go.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Dial {
+    /// Test farm: every address stands for this one, a loopback address.
+    pub farm: Option<SocketAddr>,
+}
+
+impl Dial {
+    pub fn address(&self, ip: IpAddr, port: u16) -> SocketAddr {
+        self.farm.unwrap_or(SocketAddr::new(ip, port))
     }
-    Err(last)
+
+    /// Connect to the first of (at most two) addresses that answers.
+    pub(crate) async fn connect(
+        &self,
+        ips: &[IpAddr],
+        port: u16,
+        timeout: Duration,
+    ) -> io::Result<TcpStream> {
+        let mut last = io::Error::from(io::ErrorKind::HostUnreachable);
+        for ip in ips.iter().take(2) {
+            let to = TcpStream::connect(self.address(*ip, port));
+            match tokio::time::timeout(timeout, to).await {
+                Ok(Ok(s)) => return Ok(s),
+                Ok(Err(e)) => last = e,
+                Err(_) => last = io::ErrorKind::TimedOut.into(),
+            }
+        }
+        Err(last)
+    }
 }
 
 impl tower_service::Service<Uri> for Connector {
@@ -280,17 +304,19 @@ pub struct Response {
 
 impl Response {
     /// The next piece of the body as sent (still compressed, if it was).
-    /// `None` at its end, on an error, and when the request's time is up.
-    pub async fn chunk(&mut self) -> Option<Bytes> {
+    /// `None` at its end, or where the connection broke. An error when the
+    /// request's time is up.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, &'static str> {
         loop {
             let frame = tokio::time::timeout_at(self.deadline.into(), self.body.frame()).await;
             match frame {
                 Ok(Some(Ok(f))) => {
                     if let Ok(data) = f.into_data() {
-                        return Some(data);
+                        return Ok(Some(data));
                     }
                 }
-                _ => return None,
+                Ok(_) => return Ok(None),
+                Err(_) => return Err("timeout"),
             }
         }
     }
@@ -298,11 +324,17 @@ impl Response {
 
 impl HttpClient {
     /// `timeout` covers a whole request, from connect to the last byte.
-    pub fn new(dns: Arc<DnsCache>, sockets: Sockets, timeout: Duration) -> io::Result<HttpClient> {
+    pub fn new(
+        dns: Arc<DnsCache>,
+        sockets: Sockets,
+        dial: Dial,
+        timeout: Duration,
+    ) -> io::Result<HttpClient> {
         let connector = Connector {
             dns,
             tls: tls_config().map_err(io::Error::other)?,
             sockets,
+            dial,
             timeout: Duration::from_secs(5).min(timeout),
         };
         // One request at a time per host, a second or more apart: keep the

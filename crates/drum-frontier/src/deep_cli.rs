@@ -1,11 +1,14 @@
 //! `drum-frontier crawl --state-dir`: the deep crawl from the command line.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use drum_frontier::crawl::signing::HttpSigner;
-use drum_frontier::deep::{crawl, DeepConfig};
+use drum_frontier::deep::{crawl, DeepConfig, DeepStats};
+use drum_frontier::telemetry::Percentiles;
+use serde_json::{json, Value};
 
 const USAGE: &str = "\
 usage: drum-frontier crawl --state-dir DIR [--seeds FILE] [URL ...] [options]
@@ -40,6 +43,10 @@ options:
   --user-agent UA             (default web-kernel/<version> (+repo URL))
   --sign-key FILE.pem         Ed25519 key: sign requests (RFC 9421)
   --signature-agent URL       Web Bot Auth key directory
+  --summary FILE              write the run's figures to FILE as JSON
+  --test-farm ADDR            crawl examples/trap_farm: every host name leads
+                              to this loopback address, and nowhere else
+  --test-farm-delay-ms N      pause per host on the farm     (default 1000)
   --quiet                     no telemetry every five seconds
 
 Ctrl+C (or Ctrl+Break, or SIGTERM) waits up to 10 s for running requests,
@@ -76,9 +83,9 @@ fn seed(line: &str) -> Option<String> {
     }
 }
 
-fn parse(args: &[String]) -> Result<DeepConfig, String> {
+fn parse(args: &[String]) -> Result<(DeepConfig, Option<PathBuf>), String> {
     let mut cfg = DeepConfig::new("");
-    let mut state_dir = None;
+    let (mut state_dir, mut summary, mut farm_delay) = (None, None, None);
     let mut sign_key: Option<PathBuf> = None;
     let mut agent: Option<String> = None;
     let mut it = args.iter();
@@ -118,6 +125,15 @@ fn parse(args: &[String]) -> Result<DeepConfig, String> {
             "--max-js-per-domain" => cfg.max_js_per_domain = num(val()?)?,
             "--js-workers" => cfg.js_workers = num(val()?)?.clamp(1, 4) as usize,
             "--chrome" => cfg.chrome = Some(PathBuf::from(val()?)),
+            "--summary" => summary = Some(PathBuf::from(val()?)),
+            "--test-farm" => {
+                let at: SocketAddr = val()?.parse().map_err(|e| format!("{arg}: {e}"))?;
+                if !at.ip().is_loopback() {
+                    return Err(format!("{arg}: {at} is not a loopback address"));
+                }
+                cfg.farm = Some(at);
+            }
+            "--test-farm-delay-ms" => farm_delay = Some(num(val()?)?),
             "--quiet" => cfg.progress = false,
             flag if flag.starts_with('-') => {
                 return Err(format!(
@@ -146,11 +162,16 @@ fn parse(args: &[String]) -> Result<DeepConfig, String> {
             cfg.state_dir.display()
         ));
     }
-    Ok(cfg)
+    match (farm_delay, cfg.farm) {
+        (Some(ms), Some(_)) => cfg.host_delay = Duration::from_millis(ms.into()),
+        (Some(_), None) => return Err("--test-farm-delay-ms needs --test-farm".into()),
+        (None, _) => {}
+    }
+    Ok((cfg, summary))
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let cfg = parse(args)?;
+    let (cfg, summary) = parse(args)?;
     let files = match cfg.out_format.as_str() {
         "jsonl" => "pages.jsonl",
         "parquet" => "pages-*.parquet",
@@ -182,6 +203,11 @@ fn run(args: &[String]) -> Result<(), String> {
         .block_on(crawl(cfg, stop))
         .map_err(|e| e.to_string())?;
 
+    if let Some(path) = summary {
+        let json = summary_json(&s, started.elapsed());
+        std::fs::write(&path, format!("{json:#}\n"))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     let f = s.frontier;
     println!(
         "crawl {}: {} page requests in {:.1} s (+{} robots.txt, {} reused, {} sitemaps)",
@@ -233,6 +259,48 @@ fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// For scripts, such as `benchmarks/run_v2_bench.ps1`.
+fn summary_json(s: &DeepStats, wall: Duration) -> Value {
+    let (l, f) = (&s.last, &s.frontier);
+    let ms = |p: Percentiles| json!({"count": p.count, "p50": p.p50, "p95": p.p95, "p99": p.p99});
+    json!({
+        "crawl": s.generation,
+        "wall_s": wall.as_secs_f64(),
+        "page_requests": s.page_requests,
+        "robots_requests": s.robots_requests,
+        "robots_reused": s.robots_reused,
+        "sitemap_requests": s.sitemap_requests,
+        "ok_html": s.ok_html,
+        "unchanged_304": s.unchanged_304,
+        "conditional_requests": s.conditional_requests,
+        "redirects": s.redirects,
+        "near_duplicates": s.near_duplicates,
+        "needs_js": s.needs_js,
+        "js_rendered": s.js_rendered,
+        "js_rescued": s.js_rescued,
+        "js_failed": s.js_failed,
+        "js_over_budget": s.js_over_budget,
+        "http_errors": s.http_errors,
+        "fetch_errors": s.fetch_errors,
+        "retries": s.retries,
+        "hosts_dropped": s.hosts_dropped,
+        "interrupted": s.interrupted,
+        "network_pauses": s.network_pauses,
+        "over_budget": f.over_budget,
+        "traps_rejected": f.rejected,
+        "robots_disallowed": f.robots_disallowed,
+        "leases_recovered": f.leases_recovered,
+        "peak_rss_mb": crate::sysmem::peak_rss_bytes().map(|b| b >> 20),
+        "peak_private_mb": crate::sysmem::peak_private_bytes().map(|b| b >> 20),
+        "peak_sockets": s.peak_sockets,
+        "dns_ms": ms(l.dns),
+        "tls_ms": ms(l.tls),
+        "ttfb_ms": ms(l.ttfb),
+        "total_ms": ms(l.total),
+        "render_ms": ms(l.render),
+    })
+}
+
 /// Ctrl+C; also Ctrl+Break on Windows and SIGTERM elsewhere.
 async fn stop_signal() {
     let ctrl_c = async {
@@ -274,7 +342,7 @@ mod tests {
 
     #[test]
     fn parses_options_and_seeds() {
-        let c = parse(&args(
+        let (c, _) = parse(&args(
             "--state-dir d example.com https://a.test/x --max-pages 5,000 --max-depth 3 --concurrency 16 \
              --default-domain-budget 7 --recrawl --dns-mode system",
         ))
@@ -286,7 +354,7 @@ mod tests {
         );
         assert_eq!((c.frontier.domain_budget, c.recrawl), (7, true));
         assert_eq!((c.out_format, c.js_fallback), (OutFormat::Parquet, false));
-        let c = parse(&args(
+        let (c, _) = parse(&args(
             "--state-dir d a.test --out-format both --enable-js-fallback --max-js-per-domain 3 --js-workers 9",
         ))
         .unwrap();
@@ -302,6 +370,17 @@ mod tests {
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
+        for bad in ["--test-farm 192.0.2.1:80", "--test-farm-delay-ms 5"] {
+            assert!(
+                parse(&args(&format!("--state-dir d a.test {bad}"))).is_err(),
+                "{bad}"
+            );
+        }
+        let (c, _) = parse(&args(
+            "--state-dir d a.test --test-farm 127.0.0.1:80 --test-farm-delay-ms 5",
+        ))
+        .unwrap();
+        assert_eq!(c.host_delay, Duration::from_millis(5));
         assert_eq!(seed(" # note"), None);
     }
 }

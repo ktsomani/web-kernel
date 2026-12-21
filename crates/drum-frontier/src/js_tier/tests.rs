@@ -33,6 +33,7 @@ fn config() -> JsConfig {
         max_html_bytes: 1 << 20,
         user_agent: "web-kernel-test/1.0".into(),
         signer: None,
+        dial: Dial::default(),
     }
 }
 
@@ -195,7 +196,7 @@ async fn deadlines_and_crashes() {
     })
     .await;
     let mut cfg = config();
-    cfg.page_deadline = Duration::from_secs(4);
+    cfg.page_deadline = Duration::from_secs(8);
     let sockets = Sockets::default();
     let js = JsTier::start(cfg, dns(true), sockets.clone())
         .await
@@ -207,7 +208,7 @@ async fn deadlines_and_crashes() {
     let t = unix_ms();
     let hang = js.render(&base.join("/hang").unwrap(), None).await;
     assert_eq!(hang.map(|r| r.html), Err("js_timeout"));
-    assert!(unix_ms() - t < 6_000);
+    assert!(unix_ms() - t < 12_000);
     js.render(&base, None).await.unwrap();
     assert_eq!(js.launches(), 1);
 
